@@ -175,13 +175,27 @@ class UploadSizeLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
 
+class HealthBypassTrustedHostMiddleware:
+    """Пропускает healthcheck-запросы от балансировщика мимо проверки заголовка Host."""
+    def __init__(self, app, allowed_hosts):
+        self.app = app
+        self.trusted_host = TrustedHostMiddleware(app, allowed_hosts=allowed_hosts)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get('type') == 'http' and scope.get('path') == '/api/health':
+            await self.app(scope, receive, send)
+            return
+        await self.trusted_host(scope, receive, send)
+
+
 app = FastAPI(title='Сервис бронирования мест в общежитиях', version='7.28.0',
     docs_url=None if APP_ENV == 'production' else '/docs',
     redoc_url=None if APP_ENV == 'production' else '/redoc',
     openapi_url=None if APP_ENV == 'production' else '/openapi.json')
 app.add_middleware(UploadSizeLimitMiddleware)
 if ALLOWED_HOSTS:
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+    app.add_middleware(HealthBypassTrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
+
 
 @app.exception_handler(RequestValidationError)
 async def precise_request_validation_error(request: Request, exc: RequestValidationError):
