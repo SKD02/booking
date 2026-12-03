@@ -5,6 +5,7 @@ import io
 import os
 import re
 from functools import lru_cache
+from typing import Optional
 
 S3_ROUTE = '/api/media/s3/'
 
@@ -22,7 +23,7 @@ def object_url(key: str) -> str:
     return S3_ROUTE + key
 
 
-def object_key(url: str) -> str | None:
+def object_key(url: str) -> Optional[str]:
     if not url or not url.startswith(S3_ROUTE):
         return None
     try:
@@ -83,3 +84,86 @@ def read(key: str) -> bytes:
 def delete(key: str) -> None:
     object_url(key)
     client().delete_object(Bucket=bucket_name(), Key=key)
+
+
+# Private roommate photos must never be accepted by object_url / public media API.
+def _roommate_key(key):
+    if not re.fullmatch(r'private/roommates/[0-9]+/[0-9a-f]{32}\.jpg', key):
+        raise ValueError('Некорректный ключ фотографии анкеты')
+    return key
+
+def roommate_put(key, data):
+    _roommate_key(key)
+    client().put_object(Bucket=bucket_name(),Key=key,Body=data,ContentType='image/jpeg',CacheControl='private, no-store')
+    if int(client().head_object(Bucket=bucket_name(),Key=key).get('ContentLength',-1))!=len(data):
+        raise RuntimeError('S3 не подтвердил размер файла')
+
+def roommate_read(key):
+    return client().get_object(Bucket=bucket_name(),Key=_roommate_key(key))['Body'].read(1048577)
+
+def roommate_delete(key):
+    client().delete_object(Bucket=bucket_name(),Key=_roommate_key(key))
+
+
+# Local roommate files are outside the public MEDIA_DIR / StaticFiles mount.
+from pathlib import Path
+
+
+def roommate_new_key(organization_id):
+    import uuid
+    prefix = 'local/' if configured_mode() == 'local' else ''
+    return f'{prefix}private/roommates/{int(organization_id)}/{uuid.uuid4().hex}.jpg'
+
+
+def _private_local_path(key):
+    if not key.startswith('local/'):
+        raise ValueError('Некорректный локальный ключ')
+    relative = _roommate_key(key[len('local/'):])
+    base = Path(__file__).resolve().parent
+    root = Path(os.getenv('ROOMMATE_PRIVATE_DIR', str(base / 'private_media'))).expanduser()
+    if not root.is_absolute():
+        root = base / root
+    root = root.resolve()
+    public = Path(os.getenv('MEDIA_DIR', '../frontend/public/media')).expanduser()
+    if not public.is_absolute():
+        public = base / public
+    public = public.resolve()
+    if root == public or public in root.parents:
+        raise ValueError('Закрытое хранилище не должно находиться в MEDIA_DIR')
+    result = (root / relative).resolve()
+    if root not in result.parents:
+        raise ValueError('Некорректный путь фотографии')
+    dist = Path(os.getenv('FRONTEND_DIST', '../frontend/dist')).expanduser()
+    if not dist.is_absolute():
+        dist = base / dist
+    public_roots = (public, (base.parent / 'frontend/public').resolve(), dist.resolve())
+    if any(result == directory or directory in result.parents for directory in public_roots):
+        raise ValueError('Фотография анкеты не может храниться в публичном каталоге')
+    return result
+
+
+_s3_roommate_put = roommate_put
+_s3_roommate_read = roommate_read
+_s3_roommate_delete = roommate_delete
+
+
+def roommate_put(key, data):
+    if not key.startswith('local/'):
+        return _s3_roommate_put(key, data)
+    target = _private_local_path(key)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open('xb') as stream:
+        stream.write(data)
+
+
+def roommate_read(key):
+    if not key.startswith('local/'):
+        return _s3_roommate_read(key)
+    with _private_local_path(key).open('rb') as stream:
+        return stream.read(1048577)
+
+
+def roommate_delete(key):
+    if not key.startswith('local/'):
+        return _s3_roommate_delete(key)
+    _private_local_path(key).unlink(missing_ok=True)
