@@ -379,7 +379,8 @@ def csrf_failure_reason(request: Request) -> Optional[str]:
 # downloads and recommendation generation may have side effects or expose data.
 def should_audit_success(request: Request):
     path = request.url.path
-    if not path.startswith('/api/') or path in ('/api/catalog','/api/forecast','/api/quote'):
+    if not path.startswith('/api/') or path in ('/api/catalog','/api/forecast','/api/quote',
+            '/api/internal/onec/system-events/pull'):
         return False
     if request.method in ('POST','PUT','PATCH','DELETE'):
         return True
@@ -2595,7 +2596,6 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
         log(db,u,'BOOKING_CREATED','bookings',bid,
             'Бронирование подтверждено автоматически' if auto_confirm else f'Заявка {body.mode}',
             {'check_in':str(body.check_in),'check_out':str(finish),'auto_confirmed':auto_confirm})
-        db.commit()
         after = _onec_bed_registry_row(db, int(booking_org_id), bed_id) if bed_id else None
         event = {
             'event_id': str(uuid.uuid4()), 'organization_id': int(booking_org_id),
@@ -2607,6 +2607,8 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
             'check_in_date': body.check_in.isoformat(), 'check_out_date': finish.isoformat(),
             'summary': (f'Пользователь создал заявку №{bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + f' · {body.check_in.isoformat()} — {finish.isoformat()}'),
         }
+        _store_onec_system_event(db, event)
+        db.commit()
         _schedule_onec_system_event(background_tasks, event)
         return {'id':bid,'status':'CONFIRMED' if auto_confirm else 'PENDING_ADMIN',
                 'auto_confirmed':auto_confirm,
@@ -2715,7 +2717,6 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             previous_bed_status = before.get('occupancy_status') if before else None
         scalar(db,'SELECT dorm_booking.cancel_booking_by_student(:bid,:uid)',bid=booking_id,uid=owner_user_id)
         log(db,u,'BOOKING_CANCELLED','bookings',booking_id,'Отмена пользователем')
-        db.commit()
         after = _onec_bed_registry_row(db, int(booking_context['organization_id']), bed_id) if bed_id else None
         event = {
             'event_id': str(uuid.uuid4()), 'organization_id': int(booking_context['organization_id']),
@@ -2728,6 +2729,8 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             'check_out_date': str(booking_context['check_out_date'])[:10] if booking_context.get('check_out_date') else None,
             'summary': f'Пользователь отменил заявку №{booking_id}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
         }
+        _store_onec_system_event(db, event)
+        db.commit()
         _schedule_onec_system_event(background_tasks, event)
         return {'ok':True}
     except HTTPException:
@@ -3385,6 +3388,21 @@ def _deliver_onec_system_event(event: dict):
         if attempt < 3:
             time.sleep(0.2 * attempt)
     logger.warning('1C event delivery failed after 3 attempts (event_id=%s): %s', event.get('event_id'), last_error)
+
+
+def _store_onec_system_event(db: Session, event: dict):
+    """Transactional outbox: committed booking changes only, ordered per tenant."""
+    org_id = int(event['organization_id'])
+    if not ONEC_CONNECTOR_ORGANIZATION_ID or org_id != ONEC_CONNECTOR_ORGANIZATION_ID:
+        return
+    # Serialize outbox sequence allocation until COMMIT; a later committed event
+    # cannot hide an earlier uncommitted sequence from the polling cursor.
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-outbox:' || CAST(:org AS text),0))"), {'org': org_id})
+    db.execute(text("""INSERT INTO dorm_booking.onec_system_events
+        (organization_id,event_id,payload) VALUES (:org,:event,CAST(:payload AS jsonb))
+        ON CONFLICT (event_id) DO NOTHING"""),
+        {'org': org_id, 'event': event['event_id'],
+         'payload': json.dumps(event, ensure_ascii=False, default=str)})
 
 
 def _schedule_onec_system_event(background_tasks: BackgroundTasks, event: dict):
@@ -5878,11 +5896,23 @@ def apply_inventory_reconciliation(
             if missing:
                 fail(f"Для действия «{action.get('label','')}» необходимо также выбрать связанные добавления.", 409)
 
+        # Manual 1C actions additionally protect the observed occupancy and pool membership.
+        for action in selected:
+            if action.get('type') == 'ONE_C_OCCUPANCY' and action.get('expected_occupancy_status') is not None:
+                live = _onec_bed_registry_row(db, org_id, int(action['bed_id']))
+                if not live or live.get('occupancy_status') != action['expected_occupancy_status'] or live.get('pool_id') is not None:
+                    fail('Занятость или принадлежность к пулу изменилась. Обновите реестр 1С.', 409)
+                if action.get('target') and not scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.users
+                    WHERE id=:uid AND organization_id=:org AND status='ACTIVE' AND deleted_at IS NULL)""",
+                    uid=action['target']['user_id'], org=org_id):
+                    fail('Пользователь больше не активен', 409)
         # Revalidate and lock existing beds before making any changes.
         status_actions = [a for a in selected if a['type'] == 'CHANGE_STATUS']
         organization = row(db, """SELECT status,platform_blocked_at FROM dorm_booking.organizations
             WHERE id=:org""", org=org_id) or {}
         organization_active = organization.get('status') == 'ACTIVE' and not organization.get('platform_blocked_at')
+        if not organization_active and any(a.get('expected_occupancy_status') is not None for a in selected):
+            fail('Организация коннектора отключена', 409)
         fee_policy_exists = bool(scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.booking_fee_policies
             WHERE organization_id=:org)""", org=org_id))
         for action in status_actions:
@@ -6147,10 +6177,36 @@ async def internal_onec_registry(request: Request, db: Session = Depends(db_sess
             'block_name': item.get('block_name'), 'room_id': item['room_id'],
             'room_number': item['room_number'], 'bed_number': item['bed_number'],
             'publication_status': item['status'], 'occupancy_status': item['occupancy_status'],
+            'pool_id': item.get('pool_id'),
         } for item in items],
         'count': len(items),
         'checked_at': datetime.now(ZoneInfo('Europe/Moscow')).isoformat(),
     }
+
+
+@app.post('/api/internal/onec/system-events/pull')
+async def internal_onec_pull(request: Request, db: Session = Depends(db_session)):
+    raw = await request.body()
+    _verify_onec_internal_signature(request, raw)
+    org_id = _onec_connector_org_id()
+    try:
+        payload = json.loads(raw)
+        cursor = payload.get('after', 0)
+        if type(cursor) is not int or not 0 <= cursor <= 9223372036854775807:
+            raise ValueError()
+    except (ValueError, TypeError, AttributeError):
+        fail('Некорректный курсор событий 1С', 422)
+    if not scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.organizations WHERE id=:org AND status='ACTIVE' AND platform_blocked_at IS NULL)", org=org_id):
+        fail('Организация коннектора не найдена или отключена', 404)
+    if not scalar(db, "SELECT to_regclass('dorm_booking.onec_system_events') IS NOT NULL"):
+        fail('Выполните миграцию журнала событий 1С', 503)
+    items = rows(db, """SELECT id,payload,created_at FROM dorm_booking.onec_system_events
+        WHERE organization_id=:org AND id>:cursor ORDER BY id LIMIT 201""", org=org_id, cursor=cursor)
+    events = [{'cursor': int(item['id']), 'event': item['payload'],
+               'created_at': item['created_at']} for item in items[:200]]
+    return {'organization_id': org_id, 'events': events,
+            'next_cursor': events[-1]['cursor'] if events else cursor,
+            'has_more': len(items)>200}
 
 
 @app.post('/api/internal/onec/events/preview')
@@ -6213,6 +6269,13 @@ async def internal_onec_events_preview(request: Request, db: Session = Depends(d
             WHERE b.id=:bed AND b.organization_id=:org""", bed=bed_id, org=org_id)
         if not bed or bed['status'] == 'ARCHIVED':
             errors.append({'row': event_id, 'error': 'Койко-место не найдено в организации или архивировано'}); continue
+        expected_status = event.get('expected_occupancy_status')
+        if expected_status is not None:
+            registry_bed = _onec_bed_registry_row(db, org_id, bed_id)
+            if (expected_status not in ('FREE','OCCUPIED') or not registry_bed
+                    or registry_bed.get('occupancy_status') != expected_status
+                    or registry_bed.get('pool_id') is not None):
+                errors.append({'row': event_id, 'error': 'Занятость изменилась или место находится в пуле. Обновите реестр.'}); continue
         current = one_c_sync.periods(rows, db, org_id, bed_id)
         target = None
         if status == 'OCCUPIED':
@@ -6244,6 +6307,8 @@ async def internal_onec_events_preview(request: Request, db: Session = Depends(d
              (p['check_in_date'] < target['end'] and p['check_out_date'] > target['start']))]
         if maintenance:
             errors.append({'row': event_id, 'error': 'Период пересекается с ремонтом. Изменение занятости не подготовлено.'}); continue
+        if expected_status == 'FREE' and active:
+            errors.append({'row': event_id, 'error': 'На месте появился период проживания или бронирования. Обновите реестр.'}); continue
         if target and any(p.get('booking_id') for p in active):
             errors.append({'row': event_id, 'error': 'На койко-месте есть активная заявка или бронирование. Коннектор не отменяет бронирования автоматически.'}); continue
 
@@ -6277,6 +6342,8 @@ async def internal_onec_events_preview(request: Request, db: Session = Depends(d
                   'remove': remove, 'keep': same[0]['id'] if same else None, 'target': target,
                   'dependencies': [], 'row_numbers': [event_id], 'label': label,
                   'applicable': True, 'selected_by_default': True}
+        if expected_status is not None:
+            action['expected_occupancy_status'] = expected_status
         actions.append(action)
         differences.append({'id': f'diff:{index}', 'row': event_id, 'bed_id': bed_id, 'label': label,
             'field': 'Занятость / период проживания', 'current_value': old,
@@ -6387,7 +6454,6 @@ def admin_assign(bid:int,body:AssignIn,background_tasks:BackgroundTasks,db:Sessi
     try:
         pid=scalar(db,'SELECT dorm_booking.assign_quota_booking_bed(:bid,:bed,:actor)',bid=bid,bed=body.bed_id,actor=u['id'])
         log(db,u,'BED_ASSIGNED','bookings',bid,'Назначена кровать',{'bed_id':body.bed_id})
-        db.commit()
         after = _onec_bed_registry_row(db, oid, body.bed_id)
         event = {
             'event_id': str(uuid.uuid4()), 'organization_id': int(oid),
@@ -6399,6 +6465,8 @@ def admin_assign(bid:int,body:AssignIn,background_tasks:BackgroundTasks,db:Sessi
             'check_in_date': str(bk['check_in_date'])[:10], 'check_out_date': str(bk['check_out_date'])[:10],
             'summary': f'Администратор назначил место {body.bed_id} заявке №{bid}',
         }
+        _store_onec_system_event(db, event)
+        db.commit()
         _schedule_onec_system_event(background_tasks, event)
         return {'ok':True,'period_id':pid}
     except SQLAlchemyError as e:
@@ -6480,7 +6548,6 @@ def admin_booking_action(bid: int, action: str,
                 WHERE id=:id AND organization_id=:org AND status='CANCELLED' '''),
                 {'reason': reason, 'actor': u['id'], 'id': bid, 'org': oid})
         log(db,u,'BOOKING_'+action.upper(),'bookings',bid,reason or action)
-        db.commit()
         after = _onec_bed_registry_row(db, oid, bed_id) if bed_id else None
         event_type = {'confirm':'BOOKING_CONFIRMED','cancel':'BOOKING_ADMIN_CANCELLED','no_show':'BOOKING_NO_SHOW'}[action]
         event = {
@@ -6494,6 +6561,8 @@ def admin_booking_action(bid: int, action: str,
             'check_out_date': str(booking_context['check_out_date'])[:10] if booking_context.get('check_out_date') else None,
             'summary': f'Администратор: {action} заявки №{bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
         }
+        _store_onec_system_event(db, event)
+        db.commit()
         _schedule_onec_system_event(background_tasks, event)
         return {'ok':True}
     except SQLAlchemyError as e:
