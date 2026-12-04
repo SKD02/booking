@@ -196,7 +196,6 @@ app.add_middleware(UploadSizeLimitMiddleware)
 if ALLOWED_HOSTS:
     app.add_middleware(HealthBypassTrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
-
 @app.exception_handler(RequestValidationError)
 async def precise_request_validation_error(request: Request, exc: RequestValidationError):
     """Explain incorrect field instead of opaque HTTP 422 or an SQL exception."""
@@ -3242,10 +3241,10 @@ def admin_room_list(db: Session = Depends(db_session),
 # All date boundaries use the organization's existing Moscow calendar and [start, end).
 BED_OCCUPANCY_LABELS = {
     'FREE': 'Свободно', 'APPLICATION': 'Заявка', 'RESERVED': 'Бронь',
-    'OCCUPIED': 'Занято', 'POOL': 'В пуле', 'UNAVAILABLE': 'Недоступно',
+    'OCCUPIED': 'Занято', 'POOL': 'В пуле', 'UNAVAILABLE': 'Недоступно', 'ARCHIVED': 'Архивировано',
 }
 BED_OCCUPANCY_TODAY_SQL = "(now() AT TIME ZONE 'Europe/Moscow')::date"
-BED_OCCUPANCY_STATUS_SQL = f"""CASE COALESCE((
+BED_OCCUPANCY_STATUS_SQL = f"""CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELSE CASE COALESCE((
     SELECT MIN(CASE
         WHEN bp.period_type='EXISTING_OCCUPANCY' AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
         WHEN bp.period_type='BOOKING' AND bk.status='CONFIRMED'
@@ -3269,13 +3268,8 @@ BED_OCCUPANCY_STATUS_SQL = f"""CASE COALESCE((
     ELSE CASE
         WHEN EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds pb
             WHERE pb.bed_id=b.id AND pb.organization_id=b.organization_id) THEN 'POOL'
-        WHEN b.status='ACTIVE' AND EXISTS (
-            SELECT 1 FROM dorm_booking.bed_tariff_links l
-            JOIN dorm_booking.tariffs t ON t.id=l.tariff_id AND t.organization_id=l.organization_id
-            WHERE l.bed_id=b.id AND l.organization_id=b.organization_id AND t.status='ACTIVE'
-        ) THEN 'FREE'
-        ELSE 'UNAVAILABLE' END
-END"""
+        ELSE 'FREE' END
+END END"""
 
 
 # Aggregate periods and tariff links once per organization, rather than evaluating
@@ -3329,13 +3323,12 @@ SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,
          ELSE 'ANY' END AS effective_gender_policy,
     pb.pool_id,f.floor_number,bu.name AS building_name,bu.id AS building_id,c.name AS category_name,
     b.gender_policy AS gender_policy,
-    CASE COALESCE(ps.priority,5)
+    CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELSE CASE COALESCE(ps.priority,5)
       WHEN 1 THEN 'OCCUPIED' WHEN 2 THEN 'UNAVAILABLE'
       WHEN 3 THEN 'APPLICATION' WHEN 4 THEN 'RESERVED'
       ELSE CASE WHEN pb.bed_id IS NOT NULL THEN 'POOL'
-        WHEN b.status='ACTIVE' AND COALESCE(ts.has_active_tariff,FALSE) THEN 'FREE'
-        ELSE 'UNAVAILABLE' END
-    END AS occupancy_status,
+        ELSE 'FREE' END
+    END END AS occupancy_status,
     COALESCE(ps.occupied,FALSE) AS occupied,
     COALESCE(ps.future_occupied,FALSE) AS future_occupied
 FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
@@ -3553,7 +3546,7 @@ def direct_bed_publication(
     existing PostgreSQL checks (tariffs, building, category, fees, etc.).
     """
     oid = org_admin(u)
-    if body.action not in ('PUBLISH', 'WITHDRAW') or not body.bed_ids or len(body.bed_ids) > 5000:
+    if body.action not in ('PUBLISH', 'WITHDRAW', 'ARCHIVE', 'RESTORE') or not body.bed_ids or len(body.bed_ids) > 5000:
         fail('Выберите места (не более 5000) и действие')
 
     ids = sorted(set(body.bed_ids))
@@ -3569,6 +3562,30 @@ def direct_bed_publication(
         if len(beds_to_update) != len(ids):
             fail('Некоторые места не принадлежат вашей организации', 403)
 
+        if body.action in ('ARCHIVE', 'RESTORE'):
+            target_status = 'ARCHIVED' if body.action == 'ARCHIVE' else 'INACTIVE'
+            pending = [bed for bed in beds_to_update if bed['status'] != target_status]
+            if body.action == 'RESTORE' and any(bed['status'] != 'ARCHIVED' for bed in pending):
+                fail('Восстанавливать можно только архивированные места', 409)
+            if body.action == 'ARCHIVE' and pending:
+                pending_ids = [bed['id'] for bed in pending]
+                blocked = rows(db, """SELECT b.id FROM dorm_booking.beds b
+                    WHERE b.organization_id=:org AND b.id=ANY(:ids) AND (
+                      EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds pb WHERE pb.bed_id=b.id)
+                      OR EXISTS (SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
+                        AND bp.status='ACTIVE' AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date))""",
+                    org=oid, ids=pending_ids)
+                if blocked:
+                    fail('Нельзя архивировать места с действующим или будущим периодом либо привязкой к пулу. ID: ' + ', '.join(str(b['id']) for b in blocked), 409)
+            if pending:
+                db.execute(text('UPDATE dorm_booking.beds SET status=:status WHERE organization_id=:org AND id=ANY(:ids)'),
+                    {'status':target_status,'org':oid,'ids':[bed['id'] for bed in pending]})
+            log(db,u,'BEDS_ARCHIVED' if body.action=='ARCHIVE' else 'BEDS_RESTORED','beds',None,
+                details={'ids':ids,'changed':len(pending),'action':body.action})
+            db.commit()
+            return {'ok':True,'count':len(pending),'unchanged':len(ids)-len(pending),'status':'APPLIED'}
+        if any(bed['status']=='ARCHIVED' for bed in beds_to_update):
+            fail('Сначала восстановите архивированные места в свободные неопубликованные',409)
         target_status = 'ACTIVE' if body.action == 'PUBLISH' else 'INACTIVE'
         pending_beds = [bed for bed in beds_to_update if bed['status'] != target_status]
         activated_room_ids = []
@@ -3832,7 +3849,7 @@ def quota_step(quota_id:int,step:str,db:Session=Depends(db_session),u:dict=Depen
         fail('Подтверждение не требуется; используйте activate')
     if not row(db,'SELECT id FROM dorm_booking.quota_pools WHERE id=:id AND organization_id=:org',id=quota_id,org=oid):
         fail('Пул не найден',404)
-    if not scalar(db, 'SELECT 1 FROM dorm_booking.quota_pool_tariff_links WHERE pool_id=:pool',pool=quota_id):
+    if not scalar(db, "SELECT EXISTS (SELECT 1 FROM dorm_booking.quota_pool_tariff_links l JOIN dorm_booking.tariffs t ON t.id=l.tariff_id AND t.organization_id=l.organization_id WHERE l.pool_id=:pool AND t.status='ACTIVE')",pool=quota_id):
         fail('Перед публикацией пула назначьте хотя бы один тариф',409)
     linked = scalar(db, 'SELECT count(*) FROM dorm_booking.quota_pool_beds WHERE pool_id=:id', id=quota_id)
     pool = row(db, 'SELECT quantity,inventory_mode FROM dorm_booking.quota_pools WHERE id=:id', id=quota_id)
@@ -4566,7 +4583,7 @@ SETTLEMENT_IMPORT_HEADERS = {
     'Дата окончания поселения': 'settlement_end_date',
 }
 BED_IMPORT_HEADERS = {
-    'Общежитие':'building', 'Этаж':'floor', 'Блок':'block',
+    'Общежитие':'building', 'Здание':'building', 'Апартаменты':'building', 'Этаж':'floor', 'Блок':'block',
     'Номер комнаты':'room_number', 'Комната':'room_number',
     'Вместимость':'capacity', 'Категория комфортности':'category',
     'Номер койко-места':'bed_number', 'Номер места':'bed_number',
@@ -10047,9 +10064,10 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
     from openpyxl.styles import Font, PatternFill, Alignment
     from openpyxl.formatting.rule import FormulaRule
     from openpyxl.utils import get_column_letter
-    from openpyxl.workbook.defined_name import DefinedName
 
     book = Workbook()
+    book.calculation.calcMode = 'auto'
+    book.calculation.fullCalcOnLoad = True
     sheet = book.active
     sheet.title = {'students':'Студенты','students_update':'Обновление пользователей','settlement_assignments':'Назначения поселения','beds':'Места'}[template_kind]
     header_fill = PatternFill('solid', fgColor='263655')
@@ -10079,20 +10097,24 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
     else:
         categories = rows(db, '''SELECT id,name FROM dorm_booking.comfort_categories
             WHERE organization_id=:org AND is_active=true ORDER BY name''', org=org_id)
-        buildings = rows(db, '''SELECT id,name,code FROM dorm_booking.buildings
+        buildings = rows(db, '''SELECT id,name,code,building_type FROM dorm_booking.buildings
             WHERE organization_id=:org ORDER BY name''', org=org_id)
         floors = rows(db, '''SELECT DISTINCT f.floor_number FROM dorm_booking.floors f
             WHERE f.organization_id=:org ORDER BY f.floor_number''', org=org_id)
         blocks = rows(db, '''SELECT DISTINCT name FROM dorm_booking.blocks
             WHERE organization_id=:org ORDER BY name''', org=org_id)
+        building_types = {item.get('building_type') or 'DORMITORY' for item in buildings}
+        building_title = {'DORMITORY':'Общежитие','APARTMENT':'Апартаменты'}.get(next(iter(building_types)), 'Здание') if len(building_types)==1 else 'Здание'
         tariffs = rows(db, '''SELECT t.tariff_number,t.building_id,t.status,t.room_capacity,t.id,
-            b.name AS building_name,c.name AS category_name
+            b.name AS building_name,b.building_type,c.name AS category_name,
+            t.amount,t.billing_unit,t.occupant_category,t.citizenship_category,t.season_id,ts.name AS season_name
             FROM dorm_booking.tariffs t
             JOIN dorm_booking.buildings b ON b.id=t.building_id AND b.organization_id=t.organization_id
             LEFT JOIN dorm_booking.comfort_categories c ON c.id=t.comfort_category_id
+            LEFT JOIN dorm_booking.tariff_seasons ts ON ts.id=t.season_id AND ts.organization_id=t.organization_id
             WHERE t.organization_id=:org AND t.status='ACTIVE' AND t.tariff_number IS NOT NULL
             ORDER BY t.tariff_number,t.id''', org=org_id)
-        before = ['Общежитие', 'Этаж', 'Блок', 'Номер комнаты', 'Вместимость',
+        before = [building_title, 'Этаж', 'Блок', 'Номер комнаты', 'Вместимость',
                   'Категория комфортности', 'Номер койко-места', 'Пол']
         after = ['Статус койко-места']
         if tariffs:
@@ -10165,7 +10187,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
                 sheet.cell(row_number, header_map['Дата окончания поселения']).number_format = 'DD.MM.YYYY'
         sheet.auto_filter.ref = f'A1:{get_column_letter(len(headers))}{last_row}'
     else:
-        widths = {'Общежитие': 30, 'Этаж': 10, 'Блок': 18, 'Номер комнаты': 18,
+        widths = {building_title: 30, 'Этаж': 10, 'Блок': 18, 'Номер комнаты': 18,
                   'Вместимость': 13, 'Категория комфортности': 27, 'Номер койко-места': 20,
                   'Пол': 18, 'Номера тарифов': 25, 'Статус койко-места': 24}
         for title, col in header_map.items():
@@ -10220,13 +10242,13 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
     else:
         guidance = [
             ('Добавление строки', f'Каждое новое койко-место заполняйте в следующей пустой строке. Шаблон рассчитан на {MAX_IMPORT_ROWS} строк.'),
-            ('Общежитие и этаж', 'Обязательные поля. Выберите общежитие из списка; этаж должен существовать в системе.'),
+            (f'{building_title} и этаж', 'Обязательные поля. Выберите здание из списка; этаж должен существовать в системе.'),
             ('Блок', 'Необязательное поле. Новый блок будет создан автоматически. В коридорных общежитиях оставьте пустым.'),
             ('Номер комнаты и вместимость', 'Обязательные поля. Новая комната будет создана автоматически.'),
             ('Категория комфортности', 'Для новой комнаты обязательна. Для существующей комнаты поле можно оставить пустым.'),
             ('Номер койко-места', 'Обязательное поле. Номер должен быть уникален в пределах комнаты.'),
             ('Пол', 'Необязательное поле. По умолчанию ограничений нет.'),
-            ('Тарифы', 'В каждой колонке тарифа поставьте 1 для назначения или 0 для отказа. Колонки тарифов других общежитий автоматически подсвечиваются серым.'),
+            ('Тарифы', 'В каждой колонке тарифа поставьте 1 для назначения или 0 для отказа. Колонки тарифов других зданий автоматически подсвечиваются серым; для них допустимы только 0 или пустое значение.'),
             ('Статус койко-места', 'Для существующего места укажите целевой статус. Пустое значение не меняет статус. Новое место создаётся как черновик.'),
         ]
     for title, description in guidance:
@@ -10261,7 +10283,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
         options = {
             'Пол': labels('gender_policy'),
             'Категория комфортности': [item['name'] for item in categories],
-            'Общежитие': [item['name'] for item in buildings],
+            building_title: [item['name'] for item in buildings],
             'Этаж': [str(item['floor_number']) for item in floors],
             'Блок': [item['name'] for item in blocks],
             'Номера тарифов': [item['tariff_number'] for item in tariffs],
@@ -10292,6 +10314,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
     for cell in visible[1]:
         cell.fill = header_fill
         cell.font = header_font
+        cell.alignment = Alignment(wrap_text=True, vertical='center', horizontal='center')
     visible.freeze_panes = 'A2'
     visible.sheet_view.showGridLines = False
 
@@ -10332,33 +10355,15 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
                 validation.error = 'Укажите 1 для назначения тарифа или 0 для отказа.'
                 sheet.add_data_validation(validation)
                 validation.add(f'{col}{data_start}:{col}{last_row}')
-                gray = PatternFill('solid', fgColor='D1D5DB')
-                formula = f'AND($A{data_start}<>"",IFERROR(VLOOKUP($A{data_start},BuildingLookup,2,FALSE),0)<>{item["building_id"]})'
+                gray = PatternFill('solid', fgColor='FFD1D5DB')
+                building = next(b for b in buildings if int(b['id']) == item['building_id'])
+                # Excel-native comparisons avoid a cross-sheet lookup in conditional formatting.
+                # TEXT coercion accepts both numeric IDs and the displayed name/code.
+                aliases = [building.get('name'), building.get('code'), str(building['id'])]
+                comparisons = ','.join(f'TRIM($A{data_start}&"")="{str(alias).strip().replace(chr(34), chr(34)*2)}"'
+                    for alias in aliases if alias is not None and str(alias).strip())
+                formula = f'AND(TRIM($A{data_start}&"")<>"",NOT(OR({comparisons})))'
                 sheet.conditional_formatting.add(f'{col}{data_start}:{col}{last_row}', FormulaRule(formula=[formula], fill=gray))
-            lookup_start_col = len(options) + 2
-            lookup_key_col = get_column_letter(lookup_start_col)
-            lookup_id_col = get_column_letter(lookup_start_col + 1)
-            hidden.cell(1, lookup_start_col, 'Ключ общежития')
-            hidden.cell(1, lookup_start_col + 1, 'ID общежития')
-            seen_aliases = set()
-            lookup_row = 2
-            for building in buildings:
-                aliases = [building.get('name'), building.get('code'), int(building['id'])]
-                for alias in aliases:
-                    if alias is None or str(alias).strip() == '':
-                        continue
-                    key = (type(alias).__name__, str(alias).strip().casefold())
-                    if key in seen_aliases:
-                        continue
-                    seen_aliases.add(key)
-                    hidden.cell(lookup_row, lookup_start_col, alias)
-                    hidden.cell(lookup_row, lookup_start_col + 1, int(building['id']))
-                    lookup_row += 1
-            defined = DefinedName('BuildingLookup', attr_text=f"'Справочные значения'!${lookup_key_col}$2:${lookup_id_col}${max(2, lookup_row - 1)}")
-            if hasattr(book.defined_names, 'add'):
-                book.defined_names.add(defined)
-            else:
-                book.defined_names.append(defined)
         else:
             tariff_col = get_column_letter(header_map['Номера тарифов'])
             tariff_choices = [str(item['tariff_number']) for item in rows(db,
@@ -10369,17 +10374,37 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
                 validation.showErrorMessage = False
                 sheet.add_data_validation(validation)
                 validation.add(f'{tariff_col}{data_start}:{tariff_col}{last_row}')
-        # Tariff context remains visible in the organization-local reference sheet.
-        for col, title in zip('HIJKL', ('Номер тарифа', 'Общежитие', 'Категория', 'Вместимость', 'Статус')):
-            visible[f'{col}1'] = title
-            visible[f'{col}1'].font = header_font
-            visible[f'{col}1'].fill = header_fill
-            visible.column_dimensions[col].width = 28 if col in 'IJ' else 20
+        # Keep one empty spacer column between the two reference tables.
+        visible.column_dimensions['H'].width = 4
+        tariff_headers = ['Номер тарифа', building_title, 'Тип здания', 'Категория комфортности',
+            'Вместимость', 'Категория проживающего', 'Гражданство', 'Сезон', 'Стоимость, руб.',
+            'Единица оплаты', 'Статус']
+        tariff_widths = [16, 32, 20, 28, 15, 27, 21, 25, 18, 18, 16]
+        for index, (title, width) in enumerate(zip(tariff_headers, tariff_widths), 9):
+            cell = visible.cell(1, index, title)
+            cell.font = header_font
+            cell.fill = header_fill
+            cell.alignment = Alignment(wrap_text=True, vertical='center', horizontal='center')
+            visible.column_dimensions[get_column_letter(index)].width = width
+        visible.row_dimensions[1].height = 34
+        label_maps = {key: {v['code']:v['label'] for v in values} for key,values in entries.items()}
+        def tariff_reference_label(key, value):
+            return label_maps.get(key, {}).get(value, value or '')
         for row_number, tariff in enumerate(tariffs, 2):
-            values = (tariff['tariff_number'], tariff['building_name'], tariff['category_name'],
-                      tariff['room_capacity'], 'Активен')
-            for col, value in zip('HIJKL', values):
-                visible[f'{col}{row_number}'] = value
+            values = (tariff['tariff_number'], tariff['building_name'],
+                tariff_reference_label('building_type', tariff.get('building_type')),
+                tariff['category_name'], tariff['room_capacity'],
+                tariff_reference_label('occupant_category', tariff.get('occupant_category')),
+                tariff_reference_label('citizenship_category', tariff.get('citizenship_category')),
+                tariff.get('season_name') or 'Круглогодичный', tariff.get('amount'),
+                tariff_reference_label('billing_unit', tariff.get('billing_unit')), 'Активен')
+            for index, value in enumerate(values, 9):
+                cell = visible.cell(row_number, index, value)
+                cell.alignment = Alignment(vertical='center', wrap_text=True)
+                if row_number % 2 == 0:
+                    cell.fill = PatternFill('solid', fgColor='F0F3F8')
+            visible.cell(row_number, 17).number_format = '#,##0.00'
+            visible.row_dimensions[row_number].height = 29
 
     stream = io.BytesIO()
     book.save(stream)
