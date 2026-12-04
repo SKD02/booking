@@ -175,27 +175,13 @@ class UploadSizeLimitMiddleware:
         await self.app(scope, replay_receive, send)
 
 
-class HealthBypassTrustedHostMiddleware:
-    """Пропускает healthcheck-запросы от балансировщика мимо проверки заголовка Host."""
-    def __init__(self, app, allowed_hosts):
-        self.app = app
-        self.trusted_host = TrustedHostMiddleware(app, allowed_hosts=allowed_hosts)
-
-    async def __call__(self, scope, receive, send):
-        if scope.get('type') == 'http' and scope.get('path') == '/api/health':
-            await self.app(scope, receive, send)
-            return
-        await self.trusted_host(scope, receive, send)
-
-
 app = FastAPI(title='Сервис бронирования мест в общежитиях', version='7.28.0',
     docs_url=None if APP_ENV == 'production' else '/docs',
     redoc_url=None if APP_ENV == 'production' else '/redoc',
     openapi_url=None if APP_ENV == 'production' else '/openapi.json')
 app.add_middleware(UploadSizeLimitMiddleware)
 if ALLOWED_HOSTS:
-    app.add_middleware(HealthBypassTrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
-
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=ALLOWED_HOSTS)
 
 @app.exception_handler(RequestValidationError)
 async def precise_request_validation_error(request: Request, exc: RequestValidationError):
@@ -4019,6 +4005,19 @@ class NewBuilding(BaseModel):
     settlement_category: Optional[str] = None
 
 
+def resolve_building_settlement_category(value: Optional[str], required: bool,
+                                         existing: Optional[str] = None) -> Optional[str]:
+    # A hidden/empty frontend field is not an invalid category. Retain an
+    # earlier assignment while the organization has disabled the restriction.
+    category = value.strip() if value is not None else None
+    category = category or None
+    if category not in (None, 'VO', 'DORM_6', 'PETERHOF', 'DORM_11'):
+        fail('Выберите категорию заселения: ВО, Общ. №6, Петергоф или Общ. №11.', 422)
+    if required and category is None:
+        fail('При включённом ограничении поселения обязательно укажите категорию общежития.', 422)
+    return existing if category is None and not required else category
+
+
 def six_decimal_coordinate(value: Optional[float], limit: int):
     if value is None:
         return None
@@ -4161,10 +4160,8 @@ def add_building(body:NewBuilding,db:Session=Depends(db_session),u:dict=Depends(
             fail('Недопустимое правило размещения по полу',422)
         if body.building_type not in ('DORMITORY','APARTMENT'):
             fail('Недопустимый тип здания',422)
-        if body.settlement_category not in (None, 'VO','DORM_6','PETERHOF','DORM_11'):
-            fail('Выберите категорию заселения: ВО, Общ. №6, Петергоф или Общ. №11.',422)
-        if student_dormitory_assignment_required(db, oid) and not body.settlement_category:
-            fail('При включённом ограничении поселения обязательно укажите категорию общежития.',422)
+        settlement_category = resolve_building_settlement_category(
+            body.settlement_category, student_dormitory_assignment_required(db, oid))
         # Temporary collision-proof code during INSERT; after IDENTITY allocation the final code
         # is derived from the real ID. Legacy user codes remain unchanged.
         temporary_code = 'SYS_NEW_' + secrets.token_hex(12).upper()
@@ -4174,7 +4171,7 @@ def add_building(body:NewBuilding,db:Session=Depends(db_session),u:dict=Depends(
           org=oid,code=temporary_code,name=body.name.strip(),addr=body.address,district=body.district,
           lat=six_decimal_coordinate(body.latitude,90),lon=six_decimal_coordinate(body.longitude,180),
           layout=body.building_layout,type=body.building_type,floors=body.total_floors,
-          desc=body.description,g=body.gender_policy,guests=body.allow_guests,settlement_category=body.settlement_category)
+          desc=body.description,g=body.gender_policy,guests=body.allow_guests,settlement_category=settlement_category)
         generated_code = f'SYS_BUILDING_{bid}'
         if scalar(db, 'SELECT 1 FROM dorm_booking.buildings WHERE organization_id=:org AND code=:code',
                   org=oid, code=generated_code):
@@ -11302,13 +11299,13 @@ def admin_update_building(building_id: int, body: BuildingEdit,
         fail('Недопустимое ограничение по полу', 422)
     if body.building_type not in ('DORMITORY','APARTMENT'):
         fail('Недопустимый тип общежития',422)
-    if body.settlement_category not in (None, 'VO','DORM_6','PETERHOF','DORM_11'):
-        fail('Выберите категорию заселения: ВО, Общ. №6, Петергоф или Общ. №11.',422)
-    if student_dormitory_assignment_required(db, org_id) and not body.settlement_category:
-        fail('При включённом ограничении поселения обязательно укажите категорию общежития.',422)
-    if not row(db, 'SELECT id FROM dorm_booking.buildings WHERE id=:id AND organization_id=:org',
-               id=building_id, org=org_id):
+    existing_building = row(db, 'SELECT id, settlement_category FROM dorm_booking.buildings WHERE id=:id AND organization_id=:org FOR UPDATE',
+                            id=building_id, org=org_id)
+    if not existing_building:
         fail('Общежитие не найдено', 404)
+    settlement_category = resolve_building_settlement_category(
+        body.settlement_category, student_dormitory_assignment_required(db, org_id),
+        existing=existing_building.get('settlement_category'))
     if body.building_layout=='CORRIDOR':
         existing_blocks=scalar(db,'''SELECT 1 FROM dorm_booking.blocks
             WHERE building_id=:building AND organization_id=:org LIMIT 1''',
@@ -11323,7 +11320,7 @@ def admin_update_building(building_id: int, body: BuildingEdit,
                   lat=six_decimal_coordinate(body.latitude, 90),
                   lon=six_decimal_coordinate(body.longitude, 180),
                   layout=body.building_layout,building_type=body.building_type,
-                  total_floors=body.total_floors,gender=body.gender_policy,settlement_category=body.settlement_category)
+                  total_floors=body.total_floors,gender=body.gender_policy,settlement_category=settlement_category)
     try:
         db.execute(text('''UPDATE dorm_booking.buildings SET
             name=:name,address=:address,district=:district,
