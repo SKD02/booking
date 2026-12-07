@@ -6983,7 +6983,15 @@ def student_restrictions(db, organization_id, login=None):
 
 
 def student_restriction(db, user):
+    """Return a settlement restriction only while the organization's placement policy is enabled.
+
+    The stored NONE assignment and its reason are intentionally retained when the
+    setting is switched off, but they must not affect the legacy booking flow,
+    catalog visibility, student profile, or partner/home inventory permissions.
+    """
     if not user or user.get('role') != 'STUDENT' or not user.get('organization_id') or not user.get('login'):
+        return {}
+    if not student_dormitory_assignment_required(db, int(user['organization_id'])):
         return {}
     return student_restrictions(db, user['organization_id'], user['login']).get(str(user['login']).lower(), {})
 
@@ -7008,7 +7016,10 @@ def apply_student_violations(db, org, login, values=None):
 
 
 def enrich_student_violations(db, users, org):
-    restrictions = student_restrictions(db, org)
+    # Keep the stored assignments for a future re-enable, but do not expose them
+    # as active restrictions or let them reveal stale reasons while the feature is off.
+    enabled = student_dormitory_assignment_required(db, int(org))
+    restrictions = student_restrictions(db, org) if enabled else {}
     for user in users:
         if user.get('role') == 'STUDENT':
             user.update(restrictions.get(str(user['login']).lower(), {'settlement_blocked':False,'violation_1':0,'violation_2':0,'violation_reason':''}))
@@ -7185,6 +7196,10 @@ def enforce_student_settlement_eligibility(db: Session, user: dict, building_id:
     # Their availability is controlled by partner_can_book and the host's own rules.
     if is_partner_building(db, user, building_id):
         return {'enabled': False, 'partner_rules': True}
+    # Both NONE and the violation reason are part of the optional placement policy.
+    # With the checkbox disabled, preserve the original unrestricted home booking flow.
+    if not student_dormitory_assignment_required(db, int(user['organization_id'])):
+        return {'enabled': False, 'categories': (), 'partner_rules': False}
     restriction = student_restriction(db, user)
     if restriction:
         fail('Бронирование в общежитиях вашей организации запрещено: ' + restriction['message'],403)
