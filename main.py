@@ -124,6 +124,7 @@ class UploadSizeLimitMiddleware:
             '/api/admin/beds/import': MAX_UPLOAD_BYTES + 1024 * 1024,
             '/api/admin/inventory/reconcile/preview': MAX_UPLOAD_BYTES + 1024 * 1024,
             '/api/admin/users/import': MAX_UPLOAD_BYTES + 1024 * 1024,
+            '/api/admin/users/import-settlement': MAX_UPLOAD_BYTES + 1024 * 1024,
             '/api/admin/media': MAX_UPLOAD_BYTES + 1024 * 1024,
             '/api/admin/organization/logo': MAX_UPLOAD_BYTES + 1024 * 1024,
             '/api/roommates/me': 6 * 1024 * 1024 + 1024 * 1024,
@@ -975,7 +976,6 @@ def public_catalog_cities(db:Session=Depends(db_session)):
       FROM dorm_booking.organizations o
       WHERE o.status='ACTIVE' AND o.platform_blocked_at IS NULL
         AND NULLIF(btrim(o.city),'') IS NOT NULL
-        AND NOT EXISTS (SELECT 1 FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=o.id)
         AND EXISTS (SELECT 1 FROM dorm_booking.buildings b
                     WHERE b.organization_id=o.id AND b.status='ACTIVE')
       ORDER BY o.city""")]
@@ -1437,6 +1437,7 @@ def me(u: dict = Depends(current_user),db: Session = Depends(db_session)):
     profile['organization_type'] = u.get('organization_type')
     profile['organization_short_name'] = scalar(db, 'SELECT short_name FROM dorm_booking.organizations WHERE id=:id',id=u['organization_id']) if u['organization_id'] else None
     if u['role'] == 'STUDENT':
+        profile['settlement_restriction'] = student_restriction(db, u) or {'settlement_blocked':False}
         profile['require_student_dormitory_assignment'] = student_dormitory_assignment_required(db, u['organization_id'])
         cards = rows(db, """SELECT id,student_ticket_number,education_basis,study_status,
             study_start_date,study_end_date,faculty,education_program,course_number,
@@ -1595,6 +1596,12 @@ def personal_view_period(db: Session, visitor: Optional[dict], start: Optional[d
     if visitor and visitor.get('role') == 'GUEST':
         check_in, check_out, access_ok = guest_permitted_view_period(db, visitor, start, finish, rules)
         return check_in, check_out, bool(profile_ok and rules and access_ok)
+    # A settlement prohibition applies only to the student's home organization.
+    # Partner buildings are governed by the partner's booking rules and remain visible.
+    if (visitor and visitor.get('role') == 'STUDENT'
+            and (host_org_id is None or int(host_org_id) == int(visitor['organization_id']))
+            and student_restriction(db, visitor)):
+        profile_ok = False
     placement = student_settlement_policy(db, visitor, rules=rules) if visitor and visitor.get('role') == 'STUDENT' and not host_org_id else {'enabled': False}
     default_start = clock_date(db) + timedelta(days=int((rules or {}).get('start_min_days', 1)))
     if start is None and placement.get('enabled') and placement.get('start_date'):
@@ -1834,12 +1841,13 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
         public_buildings = rows(db, """SELECT b.id,b.organization_id,b.name,b.address,
             b.district,b.latitude,b.longitude,b.description,
             o.brand_primary_color AS organization_primary_color,o.brand_logo_url AS organization_logo_url,
-            o.short_name AS organization_short_name,o.name AS organization_name
+            o.short_name AS organization_short_name,o.name AS organization_name,
+            (SELECT pa.organization_type FROM dorm_booking.partner_applications pa
+             WHERE pa.host_organization_id=o.id ORDER BY pa.id DESC LIMIT 1) AS partner_type
             FROM dorm_booking.buildings b
             JOIN dorm_booking.organizations o ON o.id=b.organization_id
             WHERE b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
-              AND NOT EXISTS (SELECT 1 FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=o.id)
-              AND (CAST(:organization_id AS bigint) IS NULL OR b.organization_id=:organization_id)
+                    AND (CAST(:organization_id AS bigint) IS NULL OR b.organization_id=:organization_id)
               AND (CAST(:city AS text) IS NULL OR o.city=:city)
               AND (CAST(:building_id AS bigint) IS NULL OR b.id=:building_id)
               AND (CAST(:district AS text) IS NULL OR b.district=:district)
@@ -1879,31 +1887,45 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
                 min_capacity=f.min_capacity, max_capacity=f.max_capacity,
                 gender=gender, min_price=f.min_price,
                 max_price=f.max_price, occupant=occupant, citizenship=(visitor.get('citizenship_category') if visitor and visitor['role'] in ('STUDENT','GUEST') else None), start=start, finish=finish)
+    restriction = student_restriction(db, visitor)
     placement = student_settlement_policy(db, visitor) if visitor and visitor.get('role') == 'STUDENT' else {'enabled': False}
     placement_period_ok = (not placement.get('enabled') or student_settlement_period_allowed(placement, start, finish))
     allowed_settlement_categories = set(placement.get('categories') or ())
     def collect_offer_rows(parameters):
         return rows(db, CATALOG_EXACT, **parameters) + [x for x in rows(db, CATALOG_QUOTA, **parameters) if x['free_quantity'] > 0]
     partner_periods = {}
-    if placement.get('enabled'):
-        # Query home inventory using the selected card's academic period only.
-        offers = [o for o in collect_offer_rows(dict(args, partner_scope=False))
-                  if o.get('settlement_category') in allowed_settlement_categories] if profile_ok and placement_period_ok else []
-        # Partner inventory uses the normal booking rules, not the university's allocation.
-        partner_hosts = rows(db, """SELECT DISTINCT pa.host_organization_id AS id
-            FROM dorm_booking.partner_invitations m
-            JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
-            WHERE m.university_id=:org AND dorm_booking.partner_can_book(:org,pa.host_organization_id)
-              AND pa.host_organization_id<>:org""", org=selected_org)
+    partner_hosts = rows(db, """SELECT DISTINCT pa.host_organization_id AS id
+        FROM dorm_booking.partner_invitations m
+        JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
+        WHERE m.university_id=:org AND dorm_booking.partner_can_book(:org,pa.host_organization_id)
+          AND pa.host_organization_id<>:org""", org=selected_org) if visitor and visitor.get('role') == 'STUDENT' else []
+
+    def collect_partner_offers():
+        partner_offers = []
         for host in partner_hosts:
-            host_id = host['id']
+            host_id = int(host['id'])
             partner_start, partner_finish, partner_ok = personal_view_period(
                 db, visitor, f.check_in, f.check_out, host_org_id=host_id)
             partner_periods[host_id] = (partner_start, partner_finish)
-            if partner_ok:
-                if scalar(db, 'SELECT dorm_booking.partner_can_book(:org,:host)', org=selected_org, host=host_id):
-                    offers += collect_offer_rows(dict(args, organization_id=host_id, partner_scope=False,
-                                                      start=partner_start, finish=partner_finish))
+            if partner_ok and scalar(db, 'SELECT dorm_booking.partner_can_book(:org,:host)',
+                                     org=selected_org, host=host_id):
+                partner_offers.extend(collect_offer_rows(dict(args, organization_id=host_id,
+                    partner_scope=False, start=partner_start, finish=partner_finish)))
+        return partner_offers
+
+    if placement.get('enabled'):
+        # Home inventory follows the selected card's assigned categories and period.
+        # A login-wide violation suppresses only this organization's own inventory.
+        offers = ([o for o in collect_offer_rows(dict(args, partner_scope=False))
+                   if o.get('settlement_category') in allowed_settlement_categories]
+                  if profile_ok and placement_period_ok and not restriction else [])
+        # Partner inventory remains available under the partner's own rules,
+        # including when the student is prohibited from the home university's dorms.
+        offers.extend(collect_partner_offers())
+    elif restriction:
+        # Without the allocation policy, still expose partner offers to a student
+        # whose home-organization settlement is prohibited.
+        offers = collect_partner_offers()
     else:
         offers = collect_offer_rows(args) if profile_ok else []
     if f.mode in ('QUOTA', 'EXACT_BED'):
@@ -1946,7 +1968,7 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
     # Show genuine published SPbGU buildings even before rooms/beds/tariffs are imported.
     # No synthetic availability: such buildings have free=0 and min_price=None.
     additional = []
-    if not f.available_only:
+    if restriction or not f.available_only:
         additional = rows(db,"""SELECT bu.id,bu.organization_id,bu.name,bu.address,bu.district,
           bu.latitude,bu.longitude,bu.description,bu.settlement_category, org.brand_primary_color AS organization_primary_color,
           org.brand_logo_url AS organization_logo_url,org.short_name AS organization_short_name,org.name AS organization_name,
@@ -1959,15 +1981,15 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
           AND (CAST(:building_id AS BIGINT) IS NULL OR bu.id=:building_id)
           AND (CAST(:district AS TEXT) IS NULL OR bu.district=:district)
           ORDER BY bu.name""",partner_scope=partner_scope,organization_id=selected_org,city=selected_city,guest_only=is_guest,building_id=f.building_id,district=f.district)
-        if placement.get('enabled'):
+        if placement.get('enabled') and not restriction:
             today = clock_date(db)
             additional = [b for b in additional if b['organization_id'] != selected_org or
                           (b.get('settlement_category') in allowed_settlement_categories and placement.get('start_date')
                            and placement.get('end_date') and placement['end_date'] >= max(today, placement['start_date']))]
     for b in additional:
         if (b['id'] not in buildings
-                and f.category_id is None and f.capacity is None
-                and f.min_capacity is None and f.max_capacity is None and not f.amenities):
+                and (restriction or (f.category_id is None and f.capacity is None
+                and f.min_capacity is None and f.max_capacity is None and not f.amenities))):
             buildings[b['id']] = dict(**b,free=0,min_price=None,offers=[],price_unit='MONTH')
     result = list(buildings.values())
     if placement.get('enabled'):
@@ -2006,11 +2028,16 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
             placement_message = 'Для вашего студенческого билета ещё не назначен полный период поселения. Обратитесь к администратору организации.'
         else:
             placement_message = 'Выбранная дата или период проживания не входит в назначенный вам период поселения.'
+    if restriction:
+        placement_message = ('В общежитиях вашей организации бронирование запрещено: '
+                             + restriction['message']
+                             + ' Партнёрские общежития доступны для бронирования по правилам партнёров.')
     return {'buildings':result,'offers_count':len(offers),'total_free':sum(b['free'] for b in result),
             'check_in':start,'check_out':finish,'sort':sort,
             'student_card_id':visitor['id'] if visitor.get('role')=='STUDENT' else None,
-            'placement_restriction':{'enabled':bool(placement.get('enabled')),
-                'eligible':bool(placement_period_ok),'message':placement_message}}
+            'placement_restriction':{'enabled':bool(placement.get('enabled') or restriction),
+                'eligible':bool(placement_period_ok and not restriction),'message':placement_message,
+                'settlement_blocked':bool(restriction)}}
 
 
 @app.get('/api/catalog/filters')
@@ -2026,21 +2053,19 @@ def catalog_filters(organization_id: Optional[int] = None, city: Optional[str] =
         organization_id = visitor['organization_id']
         city = None  # Tenant scope must not be made empty by the global city setting.
     partner_scope = bool(visitor and visitor['role'] in ('STUDENT','GUEST'))
-    public_scope = visitor is None
     visible_buildings = rows(db, """SELECT b.id,b.name,b.organization_id,b.district,o.city,b.latitude,b.longitude,b.settlement_category
         FROM dorm_booking.buildings b
         JOIN dorm_booking.organizations o ON o.id=b.organization_id
         WHERE b.status='ACTIVE' AND o.status='ACTIVE'
           AND o.platform_blocked_at IS NULL
           AND (CAST(:org AS BIGINT) IS NULL OR b.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,b.organization_id)))
-          AND (NOT CAST(:public_scope AS boolean) OR NOT EXISTS (SELECT 1 FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=b.organization_id))
           AND (CAST(:city AS TEXT) IS NULL OR o.city=:city)
-        ORDER BY o.short_name,b.name,b.id""", org=organization_id,city=city,partner_scope=partner_scope,public_scope=public_scope)
+        ORDER BY o.short_name,b.name,b.id""", org=organization_id,city=city,partner_scope=partner_scope)
     # The public facet set includes only public information. Organizations
     # without buildings are still selectable through the public organizations list.
     if visitor and visitor.get('role') == 'STUDENT':
         placement = student_settlement_policy(db, visitor)
-        if placement.get('enabled'):
+        if placement.get('enabled') and not student_restriction(db, visitor):
             allowed_categories = set(placement.get('categories') or ())
             visible_buildings = [b for b in visible_buildings if b['organization_id'] != visitor['organization_id'] or
                                  b.get('settlement_category') in allowed_categories]
@@ -2057,8 +2082,7 @@ def catalog_filters(organization_id: Optional[int] = None, city: Optional[str] =
              JOIN dorm_booking.organizations o ON o.id=c.organization_id
              WHERE c.is_active AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
                AND (CAST(:org AS BIGINT) IS NULL OR c.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,c.organization_id)))
-          AND (NOT CAST(:public_scope AS boolean) OR NOT EXISTS (SELECT 1 FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=c.organization_id))
-             ORDER BY c.name""", org=organization_id,partner_scope=partner_scope,public_scope=public_scope)
+             ORDER BY c.name""", org=organization_id,partner_scope=partner_scope)
             if visitor is None or visitor.get('role') != 'STUDENT' or not placement.get('enabled')
             or c['organization_id'] in {b['organization_id'] for b in visible_buildings}],
         'buildings':[{'id':b['id'],'name':b['name'],'organization_id':b['organization_id'],
@@ -2145,7 +2169,7 @@ def require_guest_building(request: Request, db: Session, building_id: int):
         AND b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
         AND (NOT CAST(:guest AS boolean) OR b.allow_guests)))""",id=building_id,org=visitor['organization_id'],admin=visitor['role']=='ORG_ADMIN',guest=visitor['role']=='GUEST')
     if not allowed: fail('Объект недоступен вашей организации',403)
-    if visitor and visitor.get('role') == 'STUDENT':
+    if visitor and visitor.get('role') == 'STUDENT' and not student_restriction(db, visitor):
         enforce_student_settlement_eligibility(db, visitor, building_id)
 
 
@@ -2549,6 +2573,7 @@ class BookingIn(BaseModel):
 def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends(db_session),u:dict=Depends(current_user)):
     roles(u,'STUDENT','GUEST')
     verify_catalog_student_card(u, getattr(body, 'student_card_id', None))
+    require_student_booking_permission(db, u, lock=True)
     if body.mode not in ('EXACT_BED','QUOTA'):
         fail('Неверный способ бронирования')
     if u['role'] == 'STUDENT' and scalar(db, """SELECT EXISTS(
@@ -2667,6 +2692,13 @@ def my_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
             org=u['organization_id'],login=u['login'])
     else:
         bookings=rows(db,BOOKINGS_QUERY+' WHERE bk.person_user_id=:uid ORDER BY bk.created_at DESC',uid=u['id'])
+    if u['role'] == 'STUDENT' and student_dormitory_assignment_required(db,u['organization_id']):
+        server_now = scalar(db, 'SELECT clock_timestamp()')
+        for booking in bookings:
+            confirmed_at = booking.get('admin_confirmed_at')
+            if booking.get('status') == 'CONFIRMED' and booking.get('auto_confirmed') and confirmed_at:
+                booking['self_cancel_until'] = confirmed_at + timedelta(hours=24)
+                booking['self_cancel_server_now'] = server_now
     # Batch media lookup: no per-booking queries, and never use another organization's photos.
     if bookings:
         images=rows(db,"""SELECT organization_id,bed_id,comfort_category_id,relative_path,original_filename
@@ -4599,6 +4631,7 @@ SETTLEMENT_IMPORT_HEADERS = {
     'Доступные общежития': 'allowed_dormitory_group',
     'Дата начала поселения': 'settlement_start_date',
     'Дата окончания поселения': 'settlement_end_date',
+    'Нарушение №1': 'violation_1', 'Нарушение №2': 'violation_2', 'Причина': 'violation_reason',
 }
 BED_IMPORT_HEADERS = {
     'Общежитие':'building', 'Здание':'building', 'Апартаменты':'building', 'Этаж':'floor', 'Блок':'block',
@@ -6863,13 +6896,15 @@ def admin_remove_amenity(assignment_id:int,
 
 @app.get('/api/admin/users')
 def admin_users(db:Session=Depends(db_session),u:dict=Depends(current_user)):
-    return rows(db,"""SELECT id,login,last_name,first_name,middle_name,
+    oid=org_admin(u)
+    users=rows(db,"""SELECT id,login,last_name,first_name,middle_name,
       concat_ws(' ',last_name,first_name,middle_name) AS full_name,email,phone,gender,role,
       education_basis,citizenship_category,study_start_date,study_end_date,study_status,status,
       benefit,student_ticket_number,selected_student_card,education_program,course_number,
       education_level,study_form,group_name,faculty,allowed_dormitory_group,
       settlement_start_date,settlement_end_date,settlement_until_study_end
-      FROM dorm_booking.users WHERE organization_id=:o AND deleted_at IS NULL ORDER BY id DESC""",o=org_admin(u))
+      FROM dorm_booking.users WHERE organization_id=:o AND deleted_at IS NULL ORDER BY id DESC""",o=oid)
+    return enrich_student_violations(db, users, oid)
 
 
 def budget_study_end_required(db: Session, organization_id: int) -> bool:
@@ -6897,11 +6932,99 @@ SETTLEMENT_GROUP_LABELS = {
     'VO_DORM6_PETERHOF': 'ВО + Общ. №6 + Петергоф',
     'PETERHOF': 'Петергоф',
     'DORM11_PETERHOF': 'Общ. №11 + Петергоф',
-    'NONE': '× — нет доступных общежитий',
+    'NONE': '×',
 }
 SETTLEMENT_CATEGORY_LABELS = {
     'VO': 'ВО', 'DORM_6': 'Общ. №6', 'PETERHOF': 'Петергоф', 'DORM_11': 'Общ. №11',
 }
+
+
+VIOLATION_DEBT = 'Наличие дебиторской задолженности'
+VIOLATION_RULES = 'Нарушение правил проживания в общежитии'
+LEGACY_VIOLATION_REASON = 'Причина запрета пока не указана. Обратитесь к администратору организации.'
+
+
+def normalize_violations(first, second, reason, *, required=False):
+    def binary(value):
+        if value is None or (isinstance(value, str) and not value.strip()):
+            if required:
+                raise ValueError('Укажите 0 или 1 в обоих столбцах «Нарушение №1» и «Нарушение №2».')
+            return 0
+        if isinstance(value, bool) or str(value).strip() not in ('0', '1', '0.0', '1.0'):
+            raise ValueError('Нарушение №1 и №2: допускаются только 0 или 1.')
+        return int(float(value))
+    a, b = binary(first), binary(second)
+    reason = str(reason or '').strip()
+    if a or b:
+        reason = '; '.join(label for flag, label in ((a, VIOLATION_DEBT), (b, VIOLATION_RULES)) if flag)
+    elif required and (not reason or reason.casefold().rstrip('.:; -') in ('прочее', LEGACY_VIOLATION_REASON.casefold().rstrip('.:; -'))):
+        raise ValueError('Причина: при двух нулях укажите конкретную причину (Прочее).')
+    if len(reason) > 2000:
+        raise ValueError('Причина: не более 2000 символов.')
+    return a, b, reason
+
+
+def student_restrictions(db, organization_id, login=None):
+    # A NONE on ANY live ticket is a login-wide prohibition, including partners.
+    # No invented reasons for legacy NONE records; keep them prohibited until reviewed.
+    found = rows(db, """SELECT DISTINCT lower(blocked.login) AS login_key,
+        COALESCE(v.violation_1,0) AS violation_1, COALESCE(v.violation_2,0) AS violation_2,
+        v.reason AS violation_reason
+        FROM dorm_booking.users blocked
+        LEFT JOIN dorm_booking.student_settlement_violations v
+          ON v.organization_id=blocked.organization_id AND v.login_key=lower(blocked.login)
+        WHERE blocked.organization_id=:org AND blocked.role='STUDENT' AND blocked.deleted_at IS NULL
+          AND blocked.allowed_dormitory_group='NONE'
+          AND (CAST(:login AS text) IS NULL OR lower(blocked.login)=lower(:login))""", org=organization_id, login=login)
+    return {r['login_key']: {'settlement_blocked': True, 'violation_1': int(r.get('violation_1') or 0),
+            'violation_2': int(r.get('violation_2') or 0), 'violation_reason': r.get('violation_reason') or '',
+            'message': (('Прочее: ' if not (r.get('violation_1') or r.get('violation_2')) and not str(r.get('violation_reason') or '').casefold().startswith('прочее:') else '') + r['violation_reason']) if r.get('violation_reason') else LEGACY_VIOLATION_REASON}
+            for r in found if 'login_key' in r}
+
+
+def student_restriction(db, user):
+    if not user or user.get('role') != 'STUDENT' or not user.get('organization_id') or not user.get('login'):
+        return {}
+    return student_restrictions(db, user['organization_id'], user['login']).get(str(user['login']).lower(), {})
+
+
+def apply_student_violations(db, org, login, values=None):
+    # All callers already hold the same per-login transaction advisory lock.
+    # Reasons are one record for the whole login, not copies on student tickets.
+    blocked = scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.users
+        WHERE organization_id=:org AND lower(login)=lower(:login) AND role='STUDENT'
+          AND deleted_at IS NULL AND allowed_dormitory_group='NONE')""", org=org, login=login)
+    if not blocked:
+        db.execute(text("DELETE FROM dorm_booking.student_settlement_violations WHERE organization_id=:org AND login_key=lower(:login)"), {'org':org,'login':login})
+    elif values is not None and values[2]:
+        try:
+            a,b,reason=normalize_violations(*values, required=True)
+        except ValueError as exc:
+            fail(str(exc),422)
+        db.execute(text("""INSERT INTO dorm_booking.student_settlement_violations(organization_id,login_key,violation_1,violation_2,reason)
+            VALUES(:org,lower(:login),:a,:b,:reason) ON CONFLICT(organization_id,login_key)
+            DO UPDATE SET violation_1=EXCLUDED.violation_1,violation_2=EXCLUDED.violation_2,reason=EXCLUDED.reason,updated_at=now()"""),
+            {'org':org,'login':login,'a':a,'b':b,'reason':reason})
+
+
+def enrich_student_violations(db, users, org):
+    restrictions = student_restrictions(db, org)
+    for user in users:
+        if user.get('role') == 'STUDENT':
+            user.update(restrictions.get(str(user['login']).lower(), {'settlement_blocked':False,'violation_1':0,'violation_2':0,'violation_reason':''}))
+    return users
+
+
+def require_student_booking_permission(db, user, *, lock=False):
+    if user.get('role') != 'STUDENT':
+        return
+    if lock:
+        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
+                   {'org':str(user['organization_id']),'login':str(user['login']).lower()})
+    # Settlement restrictions are target-building scoped and are checked by
+    # enforce_student_settlement_eligibility after the offer's host is resolved.
+    if not str(user.get('student_ticket_number') or '').strip() or user.get('selected_student_card') is False:
+        fail('Выберите номер студенческого билета в личном кабинете.', 409)
 
 
 def student_dormitory_assignment_required(db: Session, organization_id: int, rules: Optional[dict] = None) -> bool:
@@ -7022,6 +7145,7 @@ def student_card_placement_matrix(db: Session=Depends(db_session), u: dict=Depen
           AND (b.organization_id=:org OR dorm_booking.partner_can_book(:org,b.organization_id))
         ORDER BY (b.organization_id<>:org),o.short_name,b.name,b.id""",org=org)
     today = clock_date(db)
+    restriction = student_restriction(db, u)
     policies = {card['id']:{**student_settlement_policy(db,card,rules=rules),
                             'budget_requires_study_end':bool(rules.get('budget_requires_study_end'))} for card in cards}
     result_cards = [{'id':card['id'],'student_ticket_number':card['student_ticket_number'],
@@ -7031,7 +7155,9 @@ def student_card_placement_matrix(db: Session=Depends(db_session), u: dict=Depen
     for building in buildings:
         permissions = {}
         for card in cards:
-            allowed, reason = student_card_building_permission(card,building,policies[card['id']],today)
+            home_blocked = bool(restriction and int(building['organization_id']) == int(org))
+            allowed, reason = ((False, restriction['message']) if home_blocked
+                               else student_card_building_permission(card,building,policies[card['id']],today))
             permissions[str(card['id'])] = {'allowed':allowed,'reason':reason}
         result_buildings.append({'id':building['id'],'name':building['name'],
             'organization_name':building['organization_name'],'partner':building['organization_id']!=org,
@@ -7055,8 +7181,15 @@ def is_partner_building(db: Session, user: Optional[dict], building_id: int) -> 
 
 def enforce_student_settlement_eligibility(db: Session, user: dict, building_id: int,
                                             start: Optional[date] = None, finish: Optional[date] = None):
+    # Partner buildings are outside the student's home-university restriction.
+    # Their availability is controlled by partner_can_book and the host's own rules.
+    if is_partner_building(db, user, building_id):
+        return {'enabled': False, 'partner_rules': True}
+    restriction = student_restriction(db, user)
+    if restriction:
+        fail('Бронирование в общежитиях вашей организации запрещено: ' + restriction['message'],403)
     policy = student_settlement_policy(db, user)
-    if not policy.get('enabled') or is_partner_building(db, user, building_id):
+    if not policy.get('enabled'):
         return policy
     building = row(db, 'SELECT settlement_category FROM dorm_booking.buildings WHERE id=:id', id=building_id)
     if not policy.get('categories'):
@@ -7100,6 +7233,9 @@ class NewStudentIn(BaseModel):
     benefit: Optional[str] = None
     student_ticket_number: Optional[str] = Field(default=None, max_length=100)
     allowed_dormitory_group: Optional[str] = None
+    violation_1: Optional[int] = Field(default=None, ge=0, le=1, strict=True)
+    violation_2: Optional[int] = Field(default=None, ge=0, le=1, strict=True)
+    violation_reason: Optional[str] = Field(default=None, max_length=2000)
     settlement_start_date: Optional[date] = None
     settlement_end_date: Optional[date] = None
     settlement_until_study_end: bool = False
@@ -7149,6 +7285,13 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
             or body.allowed_dormitory_group or body.settlement_start_date or body.settlement_end_date or body.settlement_until_study_end):
         fail('Учебные характеристики, льгота и номер студенческого билета доступны только студентам', 422)
 
+    try:
+        violations = normalize_violations(body.violation_1, body.violation_2, body.violation_reason,
+                                          required=placement_group == 'NONE')
+        if placement_group != 'NONE' and any(violations):
+            fail('Нарушения задаются при запрете поселения (×).', 422)
+    except ValueError as exc:
+        fail(str(exc), 422)
     login = body.login.strip()
     try:
         db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
@@ -7208,6 +7351,8 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
            status=account_status, benefit=benefit, ticket=ticket,
            placement_group=placement_group, settlement_start=settlement_start,
            settlement_end=settlement_end, settlement_until=settlement_until)
+        if body.role == 'STUDENT' and placement_group == 'NONE':
+            apply_student_violations(db, oid, login, violations)
         log(db, u, 'ADMIN_CREATED' if body.role == 'ORG_ADMIN' else 'STUDENT_CREATED', 'users', uid,
             details={'login': login, 'student_card_variant': bool(existing)})
         db.commit()
@@ -7301,6 +7446,9 @@ class AdminUserEditIn(BaseModel):
     benefit: Optional[str] = None
     student_ticket_number: Optional[str] = Field(default=None, max_length=100)
     allowed_dormitory_group: Optional[str] = None
+    violation_1: Optional[int] = Field(default=None, ge=0, le=1, strict=True)
+    violation_2: Optional[int] = Field(default=None, ge=0, le=1, strict=True)
+    violation_reason: Optional[str] = Field(default=None, max_length=2000)
     settlement_start_date: Optional[date] = None
     settlement_end_date: Optional[date] = None
     settlement_until_study_end: Optional[bool] = None
@@ -7394,6 +7542,14 @@ def admin_edit_user(user_id: int, body: AdminUserEditIn,
     except ValueError as exc:
         fail(str(exc), 422)
 
+    violation_fields = {'violation_1','violation_2','violation_reason'}
+    violations = None
+    if (violation_fields & body.model_fields_set) or (placement_group == 'NONE' and placement_fields & body.model_fields_set):
+        try:
+            violations = normalize_violations(body.violation_1, body.violation_2, body.violation_reason,
+                                              required=placement_group == 'NONE')
+        except ValueError as exc:
+            fail(str(exc),422)
     variants = scalar(db, """SELECT count(*) FROM dorm_booking.users
         WHERE organization_id=:org AND lower(login)=lower(:login)
           AND role='STUDENT' AND deleted_at IS NULL AND id<>:id""",
@@ -7438,6 +7594,8 @@ def admin_edit_user(user_id: int, body: AdminUserEditIn,
              'placement_group': placement_group, 'settlement_start': settlement_start,
              'settlement_end': settlement_end, 'settlement_until': settlement_until,
              'id': user_id, 'org': oid})
+        if placement_fields & body.model_fields_set or violation_fields & body.model_fields_set or placement_group == 'NONE':
+            apply_student_violations(db, oid, target['login'], violations)
         log(db, u, 'STUDENT_PROFILE_UPDATED', 'users', user_id,
             details={'student_ticket_number': ticket, 'student_login': target['login']})
         db.commit()
@@ -8175,9 +8333,11 @@ async def import_student_settlement_assignments(file: UploadFile=File(...), db: 
         if not ticket: problems.append('Номер студенческого билета: обязательное поле не заполнено')
         if len(login)>160: problems.append('Логин: максимальная длина 160 символов')
         if len(ticket)>100: problems.append('Номер студенческого билета: максимальная длина 100 символов')
-        group=None; start=None; end=None; until=False
+        group=None; start=None; end=None; until=False; violations=None
         try: group=_normalize_settlement_group(rec.get('allowed_dormitory_group'))
         except ValueError as exc: problems.append(f'Доступные общежития: {exc}')
+        try: violations=normalize_violations(rec.get('violation_1'),rec.get('violation_2'),rec.get('violation_reason'),required=group=='NONE')
+        except ValueError as exc: problems.append(str(exc))
         try: start=_excel_date_value(rec.get('settlement_start_date'))
         except (ValueError,OverflowError) as exc: problems.append(f'Дата начала поселения: {exc}')
         end_raw=rec.get('settlement_end_date')
@@ -8192,7 +8352,13 @@ async def import_student_settlement_assignments(file: UploadFile=File(...), db: 
         seen.add(key)
         if problems:
             errors.append({'row':number,'error':'; '.join(problems)}); continue
-        prepared.append({'row':number,'login':login,'ticket':ticket,'key':key,'group':group,'start':start,'end':end,'until':until})
+        prepared.append({'row':number,'login':login,'ticket':ticket,'key':key,'group':group,'start':start,'end':end,'until':until,'violations':violations})
+    by_login={}
+    for item in prepared:
+        by_login.setdefault(item['key'][0],[]).append(item)
+    for items in by_login.values():
+        if len({item['violations'] for item in items})>1:
+            errors.extend({'row':item['row'],'error':'Нарушения и причина должны совпадать для всех билетов одного логина'} for item in items)
     if errors: return {'ok':False,'errors':errors[:100],'total_errors':len(errors),'total':len(records),'imported':0}
 
     for login_key in sorted({item['key'][0] for item in prepared}):
@@ -8221,6 +8387,8 @@ async def import_student_settlement_assignments(file: UploadFile=File(...), db: 
                 settlement_start_date=:start,settlement_end_date=:finish,settlement_until_study_end=:until
                 WHERE id=:id AND organization_id=:org AND role='STUDENT' AND deleted_at IS NULL'''),
                 {'group':item['group'],'start':item['start'],'finish':item['end'],'until':item['until'],'id':item['user_id'],'org':oid})
+        for items in by_login.values():
+            apply_student_violations(db,oid,items[0]['login'],items[0]['violations'])
         log(db,u,'IMPORT_STUDENT_SETTLEMENT_ASSIGNMENTS','users',None,'Обновлены доступные общежития и периоды поселения',{'rows_success':len(prepared)})
         db.commit()
         return {'ok':True,'imported':len(prepared),'total':len(records),'errors':[]}
@@ -9963,7 +10131,7 @@ def export_user_registry(
         u.citizenship_category,u.education_basis,u.study_status,
         u.study_start_date,u.study_end_date,u.faculty,u.education_program,
         u.course_number,u.education_level,u.study_form,u.group_name,u.student_ticket_number,
-        u.selected_student_card,u.status,u.created_at,
+        u.selected_student_card,u.status,u.created_at,u.allowed_dormitory_group,
         COALESCE(bookings.booking_count,0)::INTEGER AS booking_count,
         COALESCE(bookings.booking_summary,'') AS booking_summary
       FROM dorm_booking.users u
@@ -9990,6 +10158,7 @@ def export_user_registry(
       ORDER BY u.id DESC""", org=org_id, role=role, status=status,
       has_bookings=has_bookings, booking_from=booking_from, booking_to=booking_to)
 
+    enrich_student_violations(db, users, org_id)
     user_ids = [int(item['id']) for item in users]
     bookings = []
     if user_ids:
@@ -10071,6 +10240,8 @@ def export_user_registry(
             status_labels.get(item.get('status'), item.get('status') or ''),
             item.get('created_at'), 'Да' if count else 'Нет', count, item.get('booking_summary') or '',
             'Да' if residence_by_user.get(item['id']) else 'Нет', '; '.join(residence_by_user.get(item['id'], [])),
+            SETTLEMENT_GROUP_LABELS.get(item.get('allowed_dormitory_group'),'') if item.get('role')=='STUDENT' else '',
+            item.get('violation_1'), item.get('violation_2'), item.get('violation_reason') or '',
         ])
 
     booking_status_labels = {
@@ -10110,7 +10281,7 @@ def export_user_registry(
         'Дата окончания обучения', 'Факультет', 'Программа обучения', 'Курс', 'Уровень образования',
         'Форма обучения', 'Группа', 'Номер студенческого билета', 'Выбранный билет',
         'Статус учётной записи', 'Дата создания учётной записи',
-        'Есть бронирования', 'Количество бронирований', 'Бронирования и даты', 'Есть фактическое проживание (1С)', 'Текущий договор проживания (1С)']
+        'Есть бронирования', 'Количество бронирований', 'Бронирования и даты', 'Есть фактическое проживание (1С)', 'Текущий договор проживания (1С)', 'Доступные общежития', 'Нарушение №1', 'Нарушение №2', 'Причина']
     booking_headers = ['ID бронирования', 'ID пользователя', 'Логин', 'ФИО', 'Роль',
         'Тип бронирования', 'Статус заявки', 'Дата создания', 'Дата заезда', 'Дата выезда',
         'Общежитие', 'Этаж', 'Комната', 'Койко-место', 'Пул', 'Сумма бронирования',
@@ -10161,7 +10332,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
                 'Льгота', 'Факультет', 'Программа обучения', 'Курс', 'Уровень образования', 'Форма обучения', 'Группа']
         else:
             headers = ['Логин', 'Номер студенческого билета', 'Доступные общежития',
-                'Дата начала поселения', 'Дата окончания поселения']
+                'Дата начала поселения', 'Дата окончания поселения', 'Нарушение №1', 'Нарушение №2', 'Причина']
         header_map = {title: index for index, title in enumerate(headers, 1)}
     else:
         categories = rows(db, '''SELECT id,name FROM dorm_booking.comfort_categories
@@ -10241,7 +10412,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
         widths = ([20, 22, 22, 22, 22, 16, 22, 22, 22, 18, 18, 30, 25, 26, 32, 10, 25, 20, 18]
                   if template_kind == 'students' else
                   [20, 25, 22, 22, 22, 16, 22, 22, 22, 18, 18, 30, 26, 32, 10, 25, 20, 18]
-                  if template_kind == 'students_update' else [20, 25, 34, 22, 22])
+                  if template_kind == 'students_update' else [20, 25, 34, 22, 22, 19, 19, 62])
         for index, width in enumerate(widths, 1):
             sheet.column_dimensions[get_column_letter(index)].width = width
         for row_number in range(data_start, last_row + 1):
@@ -10304,6 +10475,9 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
             ('Назначение строки', 'Обновляет доступные общежития и период поселения у существующего студенческого билета. Новые пользователи не создаются.'),
             ('Ключ записи', 'Логин и номер студенческого билета обязательны.'),
             ('Доступные общежития', 'Выберите одну из комбинаций: ВО + Общ. №6 + Петергоф; Петергоф; Общ. №11 + Петергоф. Значение × означает полный запрет поселения. Пустая ячейка означает, что данные ещё не обработаны.'),
+            ('Нарушение №1', '0 или 1. 1 — наличие дебиторской задолженности.'),
+            ('Нарушение №2', '0 или 1. 1 — нарушение правил проживания в общежитии.'),
+            ('Причина', 'При × обязательны оба флага. Если хотя бы один равен 1, причина определяется автоматически; при 0/0 укажите конкретную причину (Прочее). Повторите одинаковые значения во всех строках одного логина.'),
             ('Дата начала поселения', 'Допустимые начала: 15.09.ГГГГ, 15.10.ГГГГ, 29.08.ГГГГ или 15.09.ГГГГ.'),
             ('Дата окончания поселения', 'Допустимые окончания: 30.06.ГГГГ+1 или 31.07.ГГГГ+1 в соответствии с датой начала. Значение ○ означает «до окончания срока обучения». Пустая ячейка — не обработано.'),
             ('Формат дат', 'ДД.ММ.ГГГГ, например 15.09.2026.'),
@@ -10347,7 +10521,7 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
             'Форма обучения': ['Очная', 'Очно-заочная', 'Заочная'],
         }
     elif template_kind == 'settlement_assignments':
-        options = {'Доступные общежития': ['ВО + Общ. №6 + Петергоф', 'Петергоф', 'Общ. №11 + Петергоф', '×']}
+        options = {'Доступные общежития': ['ВО + Общ. №6 + Петергоф', 'Петергоф', 'Общ. №11 + Петергоф', '×'], 'Нарушение №1':['0','1'], 'Нарушение №2':['0','1']}
     else:
         options = {
             'Пол': labels('gender_policy'),
@@ -10424,15 +10598,20 @@ def admin_reference_excel_template(template_kind: str, db: Session = Depends(db_
                 validation.error = 'Укажите 1 для назначения тарифа или 0 для отказа.'
                 sheet.add_data_validation(validation)
                 validation.add(f'{col}{data_start}:{col}{last_row}')
-                gray = PatternFill('solid', fgColor='FFD1D5DB')
+                # A differential fill must carry the same color in both OOXML
+                # color slots: spreadsheet readers differ in how they paint a dxf.
+                # Keep applicable tariff cells unfilled; only mismatches are gray.
+                gray = PatternFill(patternType='solid', fgColor='FFD1D5DB', bgColor='FFD1D5DB')
                 building = next(b for b in buildings if int(b['id']) == item['building_id'])
-                # Excel-native comparisons avoid a cross-sheet lookup in conditional formatting.
-                # TEXT coercion accepts both numeric IDs and the displayed name/code.
-                aliases = [building.get('name'), building.get('code'), str(building['id'])]
-                comparisons = ','.join(f'TRIM($A{data_start}&"")="{str(alias).strip().replace(chr(34), chr(34)*2)}"'
-                    for alias in aliases if alias is not None and str(alias).strip())
-                formula = f'AND(TRIM($A{data_start}&"")<>"",NOT(OR({comparisons})))'
-                sheet.conditional_formatting.add(f'{col}{data_start}:{col}{last_row}', FormulaRule(formula=[formula], fill=gray))
+                aliases = list(dict.fromkeys(str(alias).strip() for alias in
+                    (building.get('name'), building.get('code'), building['id'])
+                    if alias is not None and str(alias).strip()))
+                selected = f'TRIM($A{data_start}&"")'
+                comparisons = ','.join(f'{selected}<>"{alias.replace(chr(34), chr(34)*2)}"'
+                    for alias in aliases)
+                formula = f'AND({selected}<>"",{comparisons})'
+                sheet.conditional_formatting.add(f'{col}{data_start}:{col}{last_row}',
+                    FormulaRule(formula=[formula], fill=gray, stopIfTrue=True))
         else:
             tariff_col = get_column_letter(header_map['Номера тарифов'])
             tariff_choices = [str(item['tariff_number']) for item in rows(db,
@@ -10837,6 +11016,7 @@ class QuoteInput(BaseModel):
 def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(current_user)):
     roles(u,'STUDENT','GUEST')
     verify_catalog_student_card(u, getattr(body, 'student_card_id', None))
+    require_student_booking_permission(db, u)
     offer_building_id = require_guest_offer(db,u,body.mode,body.offer_id)
     host_org_id = partner_host_id(db, u, offer_building_id)
     finish, _ = (booking_period_for_person(db, u, body.check_in, body.check_out, host_org_id=host_org_id)
