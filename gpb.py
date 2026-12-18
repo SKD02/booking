@@ -12,6 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlencode, urlsplit, quote
 import urllib.request
 import urllib.error
+import logging
 
 TEST_HOST = 'https://lt.pga.gazprombank.ru'
 MAX_CANCELLATION_HOURS = Decimal('24.00')
@@ -109,15 +110,55 @@ class GPBClient:
             return result
     def check_permissions(self):
         with self._lock:
-            if self._permission_at and time.monotonic()-self._permission_at<60:return
-            data=self.call('GET','/merchant/statistics/permission')
-            merchant=next((m for m in data.get('merchants',[]) if m.get('id')==self.merchant),None)
-            if data.get('refund') is not True or not merchant:
-                raise BankError('MERCHANT_PERMISSION_MISSING')
-            accounts=merchant.get('accounts')
-            if not accounts or not any(a.get('id')==self.account for a in accounts):
+            if self._permission_at and time.monotonic() - self._permission_at < 60:
+                return
+    
+            data = self.call('GET', '/merchant/statistics/permission')
+    
+            merchants = data.get('merchants') or []
+    
+            merchant = next(
+                (m for m in merchants if m.get('id') == self.merchant),
+                None
+            )
+    
+            refund = data.get('refund')
+    
+            if 'refund' not in data:
+                refund_status = 'MISSING'
+            elif refund is True:
+                refund_status = 'TRUE'
+            elif refund is False:
+                refund_status = 'FALSE'
+            else:
+                refund_status = 'INVALID_TYPE'
+    
+            accounts = (merchant.get('accounts') or []) if merchant else []
+    
+            account_found = any(
+                a.get('id') == self.account for a in accounts
+            )
+    
+            logging.getLogger('dorm_booking.gpb').warning(
+                'GPB PERMISSIONS: refund=%s; merchants_count=%s; '
+                'merchant_found=%s; accounts_count=%s; account_found=%s',
+                refund_status,
+                len(merchants),
+                merchant is not None,
+                len(accounts),
+                account_found
+            )
+    
+            if refund is not True:
+                raise BankError('MERCHANT_REFUND_PERMISSION_MISSING')
+    
+            if not merchant:
+                raise BankError('MERCHANT_NOT_ACCESSIBLE')
+    
+            if not account_found:
                 raise BankError('MERCHANT_ACCOUNT_MISSING')
-            self._permission_at=time.monotonic()
+    
+            self._permission_at = time.monotonic()
     def hosted_url(self,order_id):
         if not ORDER_RE.fullmatch(order_id):raise ValueError('Invalid order')
         # Questionnaire uses CPA and RP (two callbacks) with the bank page.
