@@ -4,13 +4,14 @@ from __future__ import annotations
 import base64
 import csv
 import calendar
-from datetime import date, datetime, time as datetime_time, timedelta
+from datetime import date, datetime, time as datetime_time, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 import hashlib
 import hmac
 import io
 import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -41,9 +42,11 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 import s3_storage
 import one_c_sync
+from gpb import GPBClient, BankError, minor_units, bank_outcome, full_release_confirmed, TOKEN_RE, ORDER_RE, cancellation_seconds, MAX_CANCELLATION_HOURS, DEFAULT_CANCELLATION_HOURS, MIN_CANCELLATION_HOURS
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
+GPB = GPBClient()
 
 
 def require_env(name):
@@ -254,7 +257,7 @@ async def no_cache_personal_inventory(request: Request, call_next):
     """
     response = await call_next(request)
     path = request.url.path
-    if (path == '/api/catalog' or path == '/api/quote' or path == '/api/admin/inventory' or
+    if (path in ('/api/catalog','/api/catalog/facets') or path == '/api/quote' or path == '/api/admin/inventory' or
         path.startswith('/api/roommates/') or path.startswith('/api/admin/roommates') or path.startswith('/api/platform/roommates') or
         path.startswith('/api/floors/') or path.startswith('/api/rooms/') or
         (path.startswith('/api/buildings/') and path.endswith('/floor-availability'))):
@@ -380,7 +383,7 @@ def csrf_failure_reason(request: Request) -> Optional[str]:
 # downloads and recommendation generation may have side effects or expose data.
 def should_audit_success(request: Request):
     path = request.url.path
-    if not path.startswith('/api/') or path in ('/api/catalog','/api/forecast','/api/quote',
+    if not path.startswith('/api/') or path in ('/api/catalog','/api/catalog/facets','/api/forecast','/api/quote',
             '/api/internal/onec/system-events/pull'):
         return False
     if request.method in ('POST','PUT','PATCH','DELETE'):
@@ -390,7 +393,7 @@ def should_audit_success(request: Request):
     if path.startswith('/api/admin/exports/') or path.endswith('/contract'):
         return True
     return bool(AUDIT_LOG_READS and getattr(request.state,'audit_actor',None)
-        and path not in ('/api/health','/api/me','/api/workspace/pending-counts',
+        and path not in ('/api/health','/api/me','/api/session','/api/workspace/pending-counts',
                          '/api/platform/logs','/api/admin/logs','/api/admin/partners'))
 
 
@@ -517,7 +520,8 @@ def wrap_db_error(exc):
             'ex_period_no_overlap':'Койка уже занята на выбранные даты. Выберите другое место или период.',
             'ex_quota_slot_no_overlap':'Этот слот количественного пула уже забронирован на выбранные даты.',
             'ck_room_active_category':'Для активной комнаты требуется указать категорию комфортности.',
-            'uq_booking_active_student_login':'У этого логина уже есть активное бронирование. Смена студенческого билета не создаёт новую возможность бронирования.',
+            'ck_users_settlement_period':'Некорректный период поселения. Проверьте даты и применение миграции v8.24.',
+            'uq_booking_active_student_login':'У этого логина уже есть действующая бронь без заселения. Сначала отмените её или заселитесь.',
             'uq_student_ticket_per_org':'Студенческий билет с таким номером уже зарегистрирован в организации.',
             'uq_selected_student_card_per_login':'Для логина уже выбран другой студенческий билет. Обновите страницу и повторите выбор.',
             'uq_nonstudent_login_per_org':'Логин уже используется другой учётной записью.',
@@ -533,6 +537,7 @@ def wrap_db_error(exc):
         return HTTPException(409, 'Операция конфликтует с существующими данными. Проверьте уникальность номера и связанные объекты.')
     # Expected business-rule exceptions from PostgreSQL must be clear to the person.
     business_errors = (
+        ('GPB_CANCEL_WINDOW_CLOSED','Платёж уже списывается или срок холда истёк. Для отмены оплаченной заявки требуется отдельное решение по возврату.'),
         ('Новое правило этажа конфликтует', 'Ограничение по полу этажа противоречит характеристикам здания или комнат.'),
         ('Конфликт распределения по полу', 'Ограничения по полу здания, этажа, блока и комнаты несовместимы. Исправьте их перед сохранением.'),
         ('Конфликт правил размещения по полу', 'Ограничение по полу противоречит параметрам вышестоящего уровня.'),
@@ -812,11 +817,11 @@ def current_user(request: Request, db: Session = Depends(db_session)) -> dict:
         request.state.audit_actor = {k:u.get(k) for k in ('id','login','role','organization_id')}
         request.state.audit_auth_context = 'signed_session'
     if u and u.get('deleted_at'):
-        fail('Доступ к удалённой учётной записи отключён', 403)
+        fail('Доступ к удалённой учётной записи отключён', 401)
     if u and u['status'] == 'BLOCKED':
-        fail('Данный аккаунт заблокирован', 403)
+        fail('Данный аккаунт заблокирован', 401)
     if not u or u['status'] != 'ACTIVE':
-        fail('Доступ к аккаунту отключён', 403)
+        fail('Доступ к аккаунту отключён', 401)
     if identity.get('password_stamp') != hashlib.sha256((u.get('password_hash') or '').encode()).hexdigest()[:24]:
         fail('Сессия устарела. Войдите снова', 401)
     if u['organization_id']:
@@ -905,13 +910,13 @@ def workspace_pending_counts(db: Session = Depends(db_session), u: dict = Depend
         """)
     oid = org_admin(u)
     return row(db, """SELECT
-       (SELECT count(*) FROM dorm_booking.bookings WHERE organization_id=:org AND status='PENDING_ADMIN') AS bookings,
+       (SELECT count(DISTINCT (bundle_id IS NOT NULL, COALESCE(bundle_id,id))) FROM dorm_booking.bookings WHERE management_organization_id=:org AND status='PENDING_ADMIN') AS bookings,
        (SELECT count(*) FROM dorm_booking.guest_accesses WHERE host_organization_id=:org AND status='WAITING_ADMIN') AS guest_approvals,
        (SELECT count(*) FROM dorm_booking.partner_invitations m
           JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
           JOIN dorm_booking.organizations o ON o.id=m.university_id
           JOIN dorm_booking.organizations h ON h.id=pa.host_organization_id
-          WHERE m.university_id=:org AND m.status='PENDING' AND pa.status='APPROVED'
+          WHERE m.university_id=:org AND m.status='PENDING' AND pa.status='APPROVED' AND pa.host_removed_at IS NULL
           AND o.organization_type='UNIVERSITY' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
           AND h.organization_type='APARTMENT_OPERATOR' AND h.status='ACTIVE' AND h.platform_blocked_at IS NULL)
        + (SELECT count(*) FROM dorm_booking.platform_messages pm
@@ -1251,8 +1256,11 @@ def admin_partner_messages(db:Session=Depends(db_session),u:dict=Depends(current
        a.login AS responded_by_login FROM dorm_booking.partner_invitations m
        JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
        LEFT JOIN dorm_booking.organizations inv ON inv.id=pa.inviting_organization_id
+       LEFT JOIN dorm_booking.organizations host ON host.id=pa.host_organization_id
        LEFT JOIN dorm_booking.users a ON a.id=m.responded_by
-       WHERE m.university_id=:org ORDER BY (m.status='PENDING') DESC,m.sent_at DESC,m.id DESC""",org=oid)
+       WHERE m.university_id=:org AND (m.status<>'PENDING' OR (
+          pa.status='APPROVED' AND pa.host_removed_at IS NULL AND host.organization_type='APARTMENT_OPERATOR'
+          AND host.status='ACTIVE' AND host.platform_blocked_at IS NULL)) ORDER BY (m.status='PENDING') DESC,m.sent_at DESC,m.id DESC""",org=oid)
 
 
 class PartnerDecision(BaseModel):
@@ -1272,7 +1280,7 @@ def decide_partner_message(message_id:int,body:PartnerDecision,db:Session=Depend
           JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
           JOIN dorm_booking.organizations o ON o.id=m.university_id
           JOIN dorm_booking.organizations h ON h.id=pa.host_organization_id
-          WHERE m.id=:id AND m.university_id=:org AND m.status='PENDING' AND pa.status='APPROVED'
+          WHERE m.id=:id AND m.university_id=:org AND m.status='PENDING' AND pa.status='APPROVED' AND pa.host_removed_at IS NULL
             AND o.organization_type='UNIVERSITY' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
             AND h.organization_type='APARTMENT_OPERATOR' AND h.status='ACTIVE' AND h.platform_blocked_at IS NULL
           FOR UPDATE OF m""",id=message_id,org=oid)
@@ -1319,6 +1327,10 @@ def login(body: LoginInput, response: Response, db: Session = Depends(db_session
         normalized_login = choices[0]['login']
         db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
                    {'org': str(org_id), 'login': normalized_login.casefold()})
+        if scalar(db, """SELECT 1 FROM dorm_booking.users WHERE organization_id=:org
+            AND lower(login)=lower(:login) AND role='STUDENT' AND deleted_at IS NULL AND status='BLOCKED' LIMIT 1""",
+            org=org_id,login=normalized_login):
+            fail('Данный аккаунт заблокирован',403)
         db.execute(text("""UPDATE dorm_booking.users SET status='ACTIVE'
             WHERE organization_id=:org AND lower(login)=lower(:login)
               AND role='STUDENT' AND status='PENDING' AND deleted_at IS NULL"""),
@@ -1427,6 +1439,13 @@ def csrf_token(request: Request):
     return JSONResponse({'csrf_token':token},headers={'Cache-Control':'private, no-store'})
 
 
+@app.get('/api/session')
+def session_check(u:dict=Depends(current_user)):
+    # No profile, ticket list or bookings; the current_user dependency checks
+    # durable revocation on every heartbeat.
+    return JSONResponse({'ok':True},headers={'Cache-Control':'private, no-store'})
+
+
 @app.get('/api/me')
 def me(u: dict = Depends(current_user),db: Session = Depends(db_session)):
     profile = {k: json_data(v) if isinstance(v,(date,datetime,Decimal)) else v for k,v in u.items()
@@ -1441,7 +1460,7 @@ def me(u: dict = Depends(current_user),db: Session = Depends(db_session)):
         profile['require_student_dormitory_assignment'] = student_dormitory_assignment_required(db, u['organization_id'])
         cards = rows(db, """SELECT id,student_ticket_number,education_basis,study_status,
             study_start_date,study_end_date,faculty,education_program,course_number,
-            education_level,study_form,group_name,benefit,status,selected_student_card,
+            education_level,study_form,group_name,benefit,selected_student_card,
             allowed_dormitory_group,settlement_start_date,settlement_end_date,settlement_until_study_end
             FROM dorm_booking.users WHERE organization_id=:org AND lower(login)=lower(:login)
               AND role='STUDENT' AND deleted_at IS NULL
@@ -1460,59 +1479,7 @@ class StudentCardSelectIn(BaseModel):
 def select_student_card(body: StudentCardSelectIn, request: Request, response: Response,
                         db: Session = Depends(db_session), u: dict = Depends(current_user)):
     roles(u, 'STUDENT')
-    identity = getattr(request.state, 'auth_identity', {}) or {}
-    session_id = identity.get('session_id')
-    csrf_token = identity.get('csrf_token')
-    if not session_id or not csrf_token:
-        fail('Сессия устарела. Войдите снова.', 401)
-    try:
-        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
-                   {'org': str(u['organization_id']), 'login': str(u['login']).casefold()})
-        db.execute(text('''SELECT id FROM dorm_booking.users
-            WHERE organization_id=:org AND lower(login)=lower(:login)
-              AND role='STUDENT' AND deleted_at IS NULL
-            ORDER BY id FOR UPDATE'''),
-            {'org': u['organization_id'], 'login': u['login']})
-        target = row(db, '''SELECT * FROM dorm_booking.users WHERE id=:id
-            AND organization_id=:org AND lower(login)=lower(:login)
-            AND role='STUDENT' AND status='ACTIVE' AND deleted_at IS NULL''',
-            id=body.student_user_id, org=u['organization_id'], login=u['login'])
-        if not target:
-            fail('Студенческий билет не найден или недоступен для этого логина', 404)
-        db.execute(text('''UPDATE dorm_booking.users SET selected_student_card=FALSE
-            WHERE organization_id=:org AND lower(login)=lower(:login)
-              AND role='STUDENT' AND deleted_at IS NULL'''),
-            {'org': u['organization_id'], 'login': u['login']})
-        db.execute(text('''UPDATE dorm_booking.users SET selected_student_card=TRUE
-            WHERE id=:id AND organization_id=:org AND lower(login)=lower(:login)
-              AND role='STUDENT' AND deleted_at IS NULL'''),
-            {'id': target['id'], 'org': u['organization_id'], 'login': u['login']})
-        db.execute(text('''UPDATE dorm_booking.auth_sessions s SET revoked_at=now()
-            FROM dorm_booking.users previous_user
-            WHERE s.user_id=previous_user.id AND previous_user.organization_id=:org
-              AND lower(previous_user.login)=lower(:login) AND previous_user.role='STUDENT'
-              AND s.session_hash<>:hash AND s.revoked_at IS NULL AND s.expires_at>now()'''),
-            {'org': u['organization_id'], 'login': u['login'], 'hash': session_token_hash(session_id)})
-        moved = scalar(db, '''UPDATE dorm_booking.auth_sessions SET user_id=:target
-            WHERE user_id=:current AND session_hash=:hash
-              AND revoked_at IS NULL AND expires_at>now()
-            RETURNING id''', target=target['id'], current=u['id'],
-            hash=session_token_hash(session_id))
-        if not moved:
-            fail('Сессия завершена. Войдите снова.', 401)
-        log(db, u, 'STUDENT_CARD_SELECTED', 'users', target['id'],
-            'Выбран студенческий билет', {'previous_student_user_id': u['id']})
-        db.commit()
-        set_auth_cookies(response, target, session_id, csrf_token)
-        request.state.audit_actor = {k: target.get(k) for k in ('id','login','role','organization_id')}
-        request.state.audit_auth_context = 'signed_session'
-        return {'ok': True, 'id': target['id']}
-    except HTTPException:
-        db.rollback()
-        raise
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise wrap_db_error(exc)
+    fail('Выбор отдельного студенческого билета отключён. Доступ и сроки бронирования рассчитываются по всем билетам логина.', 403)
 
 
 @app.get('/api/account/booking-rules')
@@ -1520,10 +1487,12 @@ def my_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_user)
     roles(u,'STUDENT','GUEST')
     host_org_id = partner_host_id(db, u, building_id) if building_id else None
     value=row(db,"""SELECT start_min_days,start_max_days,paid_max_months,guest_max_days,
-        budget_requires_study_end,require_student_dormitory_assignment FROM dorm_booking.booking_rules
+        budget_requires_study_end,require_student_dormitory_assignment,cancellation_hours FROM dorm_booking.booking_rules
         WHERE organization_id=:org""",org=host_org_id or u['organization_id'])
     if not value:
         fail('Правила бронирования ещё не настроены',409)
+    value['today'] = clock_date(db)
+    value['partner_rules'] = bool(host_org_id)
     if host_org_id:
         value['require_student_dormitory_assignment'] = student_dormitory_assignment_required(db, u['organization_id'])
     return value
@@ -1577,54 +1546,59 @@ def guest_permitted_view_period(db: Session, visitor: dict, start: Optional[date
 
 
 def personal_view_period(db: Session, visitor: Optional[dict], start: Optional[date] = None,
-                         finish: Optional[date] = None, *, host_org_id: Optional[int] = None) -> tuple[date, date, bool]:
-    """Use a single authorized date interval across catalog, floors and rooms.
-
-    The catalog accepts optional explicit dates; room and floor views use the
-    same interval when supplied, otherwise derive it from the guest permission.
-    """
+                         finish: Optional[date] = None, *, host_org_id: Optional[int] = None,
+                         building_id: Optional[int] = None) -> tuple[date, date, bool]:
+    """Resolve the stay interval from the longest eligible ticket for this building."""
     rules = None
     if visitor and visitor.get('role') in ('STUDENT', 'GUEST'):
-        rules = row(db, """SELECT start_min_days,start_max_days,paid_max_months,guest_max_days,require_student_dormitory_assignment
+        rules = row(db, """SELECT start_min_days,start_max_days,paid_max_months,guest_max_days,
+                      budget_requires_study_end,require_student_dormitory_assignment
                       FROM dorm_booking.booking_rules WHERE organization_id=:org""",
                     org=host_org_id or visitor['organization_id'])
     profile_ok = not (visitor and visitor.get('role') in ('STUDENT','GUEST')) or bool(
         visitor.get('gender') in ('MALE','FEMALE') and
-        visitor.get('citizenship_category') in ('RUSSIAN','FOREIGN') and
-        (visitor['role'] == 'GUEST' or
-         (visitor.get('education_basis') in ('PAID','BUDGET') and visitor.get('study_status') == 'STUDYING')))
+        visitor.get('citizenship_category') in ('RUSSIAN','FOREIGN'))
     if visitor and visitor.get('role') == 'GUEST':
         check_in, check_out, access_ok = guest_permitted_view_period(db, visitor, start, finish, rules)
         return check_in, check_out, bool(profile_ok and rules and access_ok)
-    # A settlement prohibition applies only to the student's home organization.
-    # Partner buildings are governed by the partner's booking rules and remain visible.
-    if (visitor and visitor.get('role') == 'STUDENT'
-            and (host_org_id is None or int(host_org_id) == int(visitor['organization_id']))
-            and student_restriction(db, visitor)):
-        profile_ok = False
-    placement = student_settlement_policy(db, visitor, rules=rules) if visitor and visitor.get('role') == 'STUDENT' and not host_org_id else {'enabled': False}
     default_start = clock_date(db) + timedelta(days=int((rules or {}).get('start_min_days', 1)))
-    if start is None and placement.get('enabled') and placement.get('start_date'):
-        start = max(default_start, placement['start_date'])
-    else:
-        start = start or default_start
     if visitor and visitor.get('role') == 'STUDENT':
-        if profile_ok and rules:
+        if not host_org_id and student_restriction(db, visitor):
+            fallback_start = start or default_start
+            return fallback_start, fallback_start + timedelta(days=30), False
+        if not isinstance(db, Session):
+            fallback_start = start or default_start
             try:
-                finish, _ = booking_period_for_person(db, visitor, start, None, host_org_id=host_org_id) if host_org_id else booking_period_for_person(db, visitor, start, None)
+                fallback_finish, _ = booking_period_for_person(db, visitor, fallback_start, None, host_org_id=host_org_id)
+                if isinstance(visitor, dict):
+                    visitor['_placement_card'] = visitor
+                return fallback_start, fallback_finish, bool(profile_ok and fallback_finish > fallback_start)
             except HTTPException:
-                profile_ok = False
-                finish = start + timedelta(days=30)
+                return fallback_start, fallback_start + timedelta(days=30), False
+        if host_org_id:
+            start = start or default_start
+            max_start = clock_date(db) + timedelta(days=int(rules.get('start_max_days') if rules.get('start_max_days') is not None else 7))
+            if not default_start <= start <= max_start:
+                return start, start + timedelta(days=30), False
+            candidates = student_login_booking_candidates(
+                db, visitor, start, host_org_id=host_org_id, building_id=building_id)
+        elif start is None:
+            candidates = student_login_catalog_candidates(
+                db, visitor, default_start, building_id=building_id)
         else:
-            profile_ok = False
-            finish = start + timedelta(days=30)
-        if placement.get('enabled') and not student_settlement_period_allowed(placement, start, finish):
-            profile_ok = False
-        if host_org_id and rules and not default_start <= start <= clock_date(db) + timedelta(days=int(rules['start_max_days'])):
-            profile_ok = False
-    else:
-        finish = finish or start + timedelta(days=30)
+            candidates = student_login_booking_candidates(
+                db, visitor, start, building_id=building_id)
+        if not candidates:
+            fallback_start = start or default_start
+            return fallback_start, fallback_start + timedelta(days=30), False
+        chosen = candidates[0]
+        if isinstance(visitor, dict):
+            visitor['_placement_card'] = chosen['card']
+        return chosen['start'], chosen['finish'], bool(profile_ok and chosen['finish'] > chosen['start'])
+    start = start or default_start
+    finish = finish or start + timedelta(days=30)
     return start, finish, bool(profile_ok and finish > start)
+
 
 
 def verify_catalog_student_card(visitor: Optional[dict], expected_card_id: Optional[int]):
@@ -1638,7 +1612,12 @@ def verify_catalog_student_card(visitor: Optional[dict], expected_card_id: Optio
 
 
 class SearchFilters(BaseModel):
+    include_facets: bool = False  # Calculate results and facets together when requested.
+    summary_only: bool = False  # Map/list page needs category labels, not individual offers.
+    roommate_invitation_id: Optional[int] = Field(default=None, gt=0)
+    joint_invitation_ids: list[int] = Field(default_factory=list, max_length=49)
     student_card_id: Optional[int] = Field(default=None, gt=0)
+    faculty_id: Optional[int] = Field(default=None, gt=0)
     organization_id: Optional[int] = None
     city: Optional[str] = None
     district: Optional[str] = None
@@ -1666,7 +1645,7 @@ CATALOG_EXACT = """
  bu.address,bu.district,bu.latitude,bu.longitude,bu.description AS building_description,bu.settlement_category,
  o.brand_primary_color AS organization_primary_color, o.brand_logo_url AS organization_logo_url,
  o.short_name AS organization_short_name, o.name AS organization_name,
- (SELECT pa.organization_type FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=o.id) AS partner_type,
+ CASE WHEN o.organization_type='UNIVERSITY' AND CAST(:access_org AS bigint) IS NOT NULL AND o.id<>:access_org THEN 'UNIVERSITY' ELSE (SELECT pa.organization_type FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=o.id) END AS partner_type,
  r.id AS room_id,r.room_number,r.capacity,f.id AS floor_id,f.floor_number,
  r.block_id,bl.name AS block_name,c.id AS category_id,c.name AS category_name,
  b.bed_number,'EXACT_BED' AS mode,b.id AS offer_id,
@@ -1699,7 +1678,8 @@ CATALOG_EXACT = """
  AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
  AND (bl.id IS NULL OR bl.status='ACTIVE')
  AND COALESCE(b.gender_policy,'CONFLICT')<>'CONFLICT'
- AND (CAST(:organization_id AS BIGINT) IS NULL OR bu.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:organization_id,bu.organization_id)))
+ AND (CAST(:access_org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:access_org,b.id,:guest_only))
+ AND (CAST(:organization_id AS BIGINT) IS NULL OR bu.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.building_can_book(:organization_id,bu.id)))
  AND (CAST(:city AS TEXT) IS NULL OR o.city=:city)
  AND (CAST(:guest_only AS BOOLEAN) = FALSE OR bu.allow_guests)
  AND (CAST(:building_id AS BIGINT) IS NULL OR bu.id=:building_id)
@@ -1708,12 +1688,7 @@ CATALOG_EXACT = """
  AND (CAST(:capacity AS SMALLINT) IS NULL OR r.capacity=:capacity)
  AND (CAST(:min_capacity AS SMALLINT) IS NULL OR r.capacity >= :min_capacity)
  AND (CAST(:max_capacity AS SMALLINT) IS NULL OR r.capacity <= :max_capacity)
- AND (CAST(:gender AS varchar) IS NULL OR (
-   COALESCE(b.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(r.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(f.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(bl.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(bu.gender_policy,'ANY') IN ('ANY',:gender)))
+ AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(b.id,:gender))
  AND (CAST(:occupant AS varchar) IS NULL OR EXISTS (
    SELECT 1 FROM dorm_booking.booking_fee_policies fp
    WHERE fp.organization_id=o.id AND (
@@ -1732,6 +1707,138 @@ CATALOG_EXACT = """
    AND daterange(bp.check_in_date,bp.check_out_date,'[)')
    && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
 """
+
+# Joint search evaluates physical inventory only. Compute the resident gender
+# once per room/block, and partner eligibility once per owner, rather than
+# calling nested SQL functions for every candidate bed and every card.
+JOINT_CATALOG_EXACT = """
+ WITH target_rooms AS MATERIALIZED (
+   SELECT id,block_id FROM dorm_booking.rooms
+   WHERE organization_id=:organization_id
+     AND (CAST(:building_id AS bigint) IS NULL OR building_id=:building_id)
+ ), resident_gender AS MATERIALIZED (
+   SELECT (r.block_id IS NOT NULL) AS is_block, COALESCE(r.block_id,r.id) AS scope_id,
+     CASE WHEN count(DISTINCT u.gender) FILTER (WHERE u.gender IN ('MALE','FEMALE'))>1 THEN 'CONFLICT'
+          ELSE COALESCE(min(u.gender) FILTER (WHERE u.gender IN ('MALE','FEMALE')),'ANY') END AS policy
+   FROM target_rooms r JOIN dorm_booking.beds b ON b.room_id=r.id
+   JOIN dorm_booking.bed_periods bp ON bp.bed_id=b.id
+   LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id AND bk.status IN ('PENDING_ADMIN','CONFIRMED')
+   JOIN dorm_booking.users u ON u.id=COALESCE(bk.person_user_id,bp.existing_user_id)
+   WHERE bp.organization_id=:organization_id AND bp.status='ACTIVE' AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+     AND ((bp.period_type='BOOKING' AND bk.id IS NOT NULL) OR bp.period_type='EXISTING_OCCUPANCY')
+   GROUP BY (r.block_id IS NOT NULL),COALESCE(r.block_id,r.id)
+ ), owner_access AS MATERIALIZED (
+   SELECT dorm_booking.operator_partner_can_book(:access_org,:organization_id) AS operator_allowed,
+          dorm_booking.partner_can_book(:access_org,:organization_id) AS transfer_allowed
+ ), blocked_beds AS MATERIALIZED (
+   -- Separate active occupancy from the defensive fallback for an active
+   -- booking whose period has an inconsistent status. This allows partial
+   -- indexes on the large historical tables to be used in both branches.
+   SELECT bp.bed_id FROM target_rooms r JOIN dorm_booking.beds b ON b.room_id=r.id
+   JOIN dorm_booking.bed_periods bp ON bp.bed_id=b.id
+   WHERE bp.organization_id=:organization_id AND bp.status='ACTIVE'
+     AND daterange(bp.check_in_date,bp.check_out_date,'[)')
+       && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')
+   UNION
+   SELECT bp.bed_id FROM dorm_booking.bookings bk
+   JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+   JOIN dorm_booking.beds b ON b.id=bp.bed_id
+   JOIN target_rooms r ON r.id=b.room_id
+   WHERE bp.organization_id=:organization_id
+     AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bp.status<>'ACTIVE'
+     AND daterange(bp.check_in_date,bp.check_out_date,'[)')
+       && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')
+ )
+""" + CATALOG_EXACT.replace(
+    "FROM dorm_booking.beds b\n JOIN dorm_booking.rooms r", """FROM dorm_booking.beds b
+ JOIN target_rooms target ON target.id=b.room_id
+ CROSS JOIN owner_access oa
+ LEFT JOIN dorm_booking.university_bed_transfers tr ON tr.bed_id=b.id
+ JOIN dorm_booking.rooms r""", 1
+).replace(
+    "LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id", """LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
+ LEFT JOIN resident_gender rg ON rg.is_block=(r.block_id IS NOT NULL) AND rg.scope_id=COALESCE(r.block_id,r.id)
+ LEFT JOIN blocked_beds occupied ON occupied.bed_id=b.id""", 1
+).replace(
+    "(CAST(:access_org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:access_org,b.id,:guest_only))",
+    "((tr.bed_id IS NULL AND oa.operator_allowed) OR (NOT CAST(:guest_only AS boolean) AND tr.recipient_id=:access_org AND oa.transfer_allowed))", 1
+).replace(
+    "(CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(b.id,:gender))",
+    """(CAST(:gender AS varchar) IS NULL OR
+       dorm_booking.combined_gender_policy(ARRAY[bu.gender_policy,f.gender_policy,bl.gender_policy,
+           r.gender_policy,b.gender_policy,COALESCE(rg.policy,'ANY')]::varchar[]) IN ('ANY',:gender))""", 1
+).replace(
+    """NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
+   AND (bp.status='ACTIVE' OR EXISTS (
+     SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bed_period_id=bp.id
+       AND bk.status IN ('PENDING_ADMIN','CONFIRMED')))
+   AND daterange(bp.check_in_date,bp.check_out_date,'[)')
+   && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))""",
+    "occupied.bed_id IS NULL", 1
+).replace(
+    "t.amount BETWEEN :min_price AND :max_price",
+    "(t.amount >= :min_price AND (CAST(:max_price AS numeric) IS NULL OR t.amount <= :max_price))", 1
+)
+
+
+class JointCatalogContext:
+    """Request-local reuse only: never cache permission or availability across requests.
+
+    Relax display filters for the shared SQL scan, then apply them *before*
+    selecting the longest eligible ticket, exactly as the regular search does.
+    """
+    def __init__(self, db, broad=False):
+        self.db = db
+        self.broad = broad
+        self.cache = {}
+
+    def once(self, key, load):
+        if key not in self.cache:
+            self.cache[key] = load()
+        return self.cache[key]
+
+    def offers(self, parameters):
+        p = dict(parameters)
+        if self.broad:
+            p.update(district=None,building_id=None,category_id=None,capacity=None,
+                     min_capacity=None,max_capacity=None,min_price=0,max_price=None)
+        key = ('physical',tuple(sorted(p.items())))
+        values = self.once(key, lambda: rows(self.db, JOINT_CATALOG_EXACT, **p))
+        if not self.broad:
+            return values
+        return [o for o in values if
+            (parameters['district'] is None or o.get('district') == parameters['district'])
+            and (parameters['building_id'] is None or o['building_id'] == parameters['building_id'])
+            and (parameters['category_id'] is None or o['category_id'] == parameters['category_id'])
+            and (parameters['capacity'] is None or o['capacity'] == parameters['capacity'])
+            and (parameters['min_capacity'] is None or o['capacity'] >= parameters['min_capacity'])
+            and (parameters['max_capacity'] is None or o['capacity'] <= parameters['max_capacity'])
+            and parameters['min_price'] <= float(o['monthly_amount']) <= parameters['max_price']]
+
+    def amenities(self, organization_id):
+        def load():
+            result = {}
+            for item in rows(self.db, """SELECT lower(a.code) AS code,av.building_id,av.comfort_category_id,av.room_id
+               FROM dorm_booking.amenity_values av JOIN dorm_booking.amenity_definitions a ON a.id=av.amenity_id
+               WHERE av.organization_id=:org AND av.is_present AND a.is_active""",org=organization_id):
+                for kind in ('building_id','comfort_category_id','room_id'):
+                    if item[kind] is not None:
+                        result.setdefault((kind,item[kind]),set()).add(item['code'])
+            return result
+        return self.once(('amenities',organization_id),load)
+
+    def filter_amenities(self, offers, wanted):
+        wanted = {code.lower() for code in wanted}
+        result = []
+        for offer in offers:
+            index = self.amenities(offer['organization_id'])
+            present = (index.get(('building_id',offer['building_id']),set()) |
+                       index.get(('comfort_category_id',offer['category_id']),set()) |
+                       index.get(('room_id',offer.get('room_id')),set()))
+            if wanted.issubset(present):
+                result.append(offer)
+        return result
+
 
 CATALOG_QUOTA = """
  SELECT q.id AS offer_id,q.id AS quota_pool_id,q.building_id,bu.organization_id,
@@ -1787,7 +1894,8 @@ CATALOG_QUOTA = """
     CASE WHEN t1.season_id IS NOT NULL THEN 0 ELSE 1 END,t1.amount,t1.id LIMIT 1
  ) t ON TRUE
  WHERE q.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
- AND (CAST(:organization_id AS BIGINT) IS NULL OR q.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:organization_id,q.organization_id)))
+ AND (CAST(:access_org AS BIGINT) IS NULL OR dorm_booking.operator_partner_can_book(:access_org,q.organization_id))
+ AND (CAST(:organization_id AS BIGINT) IS NULL OR q.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.operator_partner_can_book(:organization_id,q.organization_id)))
  AND (CAST(:city AS TEXT) IS NULL OR o.city=:city)
  AND (CAST(:guest_only AS BOOLEAN) = FALSE OR bu.allow_guests)
  AND (CAST(:building_id AS BIGINT) IS NULL OR bu.id=:building_id)
@@ -1816,6 +1924,31 @@ CATALOG_QUOTA = """
 """
 
 
+# The tariff is selected before price filtering in both original queries.
+# Relax display-only predicates for the shared request-local scan; retain all
+# access, tariff, occupancy and technical-period predicates.
+def broad_catalog_sql(sql):
+    return sql.replace('t.amount BETWEEN :min_price AND :max_price',
+        '(t.amount >= :min_price AND (CAST(:max_price AS numeric) IS NULL OR t.amount <= :max_price))')
+
+
+def catalog_display_match(o, p):
+    return ((p['district'] is None or o.get('district') == p['district'])
+        and (p['building_id'] is None or o['building_id'] == p['building_id'])
+        and (p['category_id'] is None or o['category_id'] == p['category_id'])
+        and (p['capacity'] is None or o['capacity'] == p['capacity'])
+        and (p['min_capacity'] is None or o['capacity'] >= p['min_capacity'])
+        and (p['max_capacity'] is None or o['capacity'] <= p['max_capacity'])
+        and p['min_price'] <= float(o['monthly_amount']) <= p['max_price'])
+
+
+def compact_catalog_result(result):
+    for building in result.get('buildings', []):
+        building['offers'] = list({o['category_id']: {'category_id': o['category_id'],
+            'category_name': o['category_name']} for o in building.get('offers', [])}.values())
+    return result
+
+
 def context_user(request: Request, db: Session):
     if not isinstance(request, Request):
         return None
@@ -1825,10 +1958,360 @@ def context_user(request: Request, db: Session):
         return None
 
 
+def catalog_near_faculty(building, faculty):
+    """Same two-kilometre radius as the catalog map; missing campus coordinates impose no filter."""
+    def coords(item):
+        try:
+            lat, lon = float(item['latitude']), float(item['longitude'])
+            if math.isfinite(lat) and math.isfinite(lon) and abs(lat) <= 90 and abs(lon) <= 180:
+                return math.radians(lat), math.radians(lon)
+        except (KeyError, ValueError, TypeError):
+            pass
+        return None
+    campuses = [point for item in faculty.get('buildings', []) if (point := coords(item)) is not None]
+    if not campuses:
+        return True
+    point = coords(building)
+    if point is None:
+        return False
+    lat, lon = point
+    for p, q in campuses:
+        h = math.sin((p-lat)/2)**2 + math.cos(lat)*math.cos(p)*math.sin((q-lon)/2)**2
+        if 6371*2*math.asin(math.sqrt(max(0, min(1, h)))) <= 2:
+            return True
+    return False
+
+
 @app.post('/api/catalog')
 def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session)):
+    started = perf_counter()
     visitor = context_user(request, db)
+    if f.roommate_invitation_id or f.joint_invitation_ids:
+        shared = JointCatalogContext(db, broad=f.include_facets)
+        result = _catalog(f, request, db, visitor, joint=shared)
+        if f.include_facets:
+            result['facets'] = _catalog_facets(f, request, db, visitor, joint=shared)
+        if f.include_facets or f.summary_only:
+            compact_catalog_result(result)
+        result['physical_query_count'] = sum(key[0]=='physical' for key in shared.cache)
+    else:
+        cache = {'broad_display': bool(f.include_facets and visitor is not None)}
+        result = _catalog(f, request, db, visitor, request_cache=cache)
+        if f.include_facets and visitor is not None:
+            result['facets'] = _catalog_facets(f, request, db, visitor, request_cache=cache,
+                                              initial_result=result)
+        if f.summary_only:
+            compact_catalog_result(result)
+        result['physical_query_count'] = sum(isinstance(key, tuple) and key[0]=='regular_offers' for key in cache)
+    result['search_ms'] = round((perf_counter()-started)*1000,1)
+    return result
+
+
+def roommate_catalog_peer(db, visitor, invitation_id, *, lock=False):
+    if not visitor or visitor.get('role') != 'STUDENT':
+        fail('Совместный поиск доступен студентам', 403)
+    peer = row(db, """SELECT other.* FROM dorm_booking.roommate_invitations i
+        JOIN dorm_booking.users sender ON sender.id=i.sender_id
+        JOIN dorm_booking.users recipient ON recipient.id=i.recipient_id
+        JOIN dorm_booking.users other ON other.id=CASE WHEN lower(sender.login)=lower(:login) THEN recipient.id ELSE sender.id END
+        WHERE i.id=:id AND i.organization_id=:org AND i.status='ACCEPTED'
+          AND i.sender_login_consent AND i.recipient_login_consent
+          AND sender.organization_id=:org AND recipient.organization_id=:org
+          AND sender.deleted_at IS NULL AND recipient.deleted_at IS NULL
+          AND sender.status='ACTIVE' AND recipient.status='ACTIVE'
+          AND sender.role='STUDENT' AND recipient.role='STUDENT'
+          AND (lower(sender.login)=lower(:login) OR lower(recipient.login)=lower(:login))
+          AND other.organization_id=:org AND other.role='STUDENT' AND other.deleted_at IS NULL
+          AND other.status='ACTIVE' AND lower(other.login)<>lower(:login)
+          AND other.gender=:gender AND other.gender IN ('MALE','FEMALE')
+          AND EXISTS(SELECT 1 FROM dorm_booking.roommate_profiles p WHERE p.user_id=other.id AND p.organization_id=:org AND p.status='APPROVED')""" + (' FOR SHARE OF i' if lock else ''),
+        id=invitation_id, org=visitor['organization_id'], login=visitor['login'], gender=visitor.get('gender'))
+    if not peer:
+        fail('Взаимное согласие недоступно или пол участников не совпадает',403)
+    return peer
+
+
+def joint_group_capacity(db, organization_id):
+    # Capacity includes the initiator. No room data -> five people total.
+    maximum = scalar(db, """SELECT max(r.capacity) FROM dorm_booking.rooms r
+        JOIN dorm_booking.buildings b ON b.id=r.building_id
+        WHERE r.organization_id=:org AND r.status='ACTIVE' AND b.status='ACTIVE'""", org=organization_id)
+    return min(50, max(1, int(maximum if maximum is not None else 5)))
+
+
+# Anchor each consent to the actual accounts that sent and answered it. If a
+# login is reused after archival, a new account must give fresh consent.
+JOINT_INVITE_ANCHORS = """EXISTS(SELECT 1 FROM dorm_booking.users a
+    WHERE a.id=i.sender_user_id AND a.organization_id=i.organization_id
+      AND lower(a.login)=i.sender_login AND a.role='STUDENT' AND a.status='ACTIVE' AND a.deleted_at IS NULL)
+    AND (i.recipient_user_id IS NULL OR EXISTS(SELECT 1 FROM dorm_booking.users a
+    WHERE a.id=i.recipient_user_id AND a.organization_id=i.organization_id
+      AND lower(a.login)=i.recipient_login AND a.role='STUDENT' AND a.status='ACTIVE' AND a.deleted_at IS NULL))"""
+
+
+def joint_consent_peers(db, visitor, invitation_ids, *, lock=False):
+    if not visitor: fail('Требуется авторизация',401)
+    roles(visitor, 'STUDENT')
+    if not invitation_ids or len(set(invitation_ids)) != len(invitation_ids) or any(i<=0 for i in invitation_ids):
+        fail('Выберите действующие согласия',403)
+    org, login = visitor['organization_id'], visitor['login'].lower()
+    if len(invitation_ids)+1 > joint_group_capacity(db,org):
+        fail('Превышена вместимость группы',422)
+    # Authorize *before* reading any profiles or availability. Lock consent rows
+    # during quote/creation, so a concurrent revocation cannot pass unnoticed.
+    consent = rows(db,"""SELECT id,recipient_login AS peer_login
+        FROM dorm_booking.joint_booking_invitations i
+        WHERE organization_id=:org AND id=ANY(:ids) AND status='ACCEPTED' AND recipient_user_id IS NOT NULL
+          AND sender_login=:login AND expires_at>clock_timestamp() AND """+JOINT_INVITE_ANCHORS+" ORDER BY id" + (' FOR SHARE OF i' if lock else ''),
+        org=org,login=login,ids=invitation_ids)
+    names=[c['peer_login'] for c in consent]
+    if len(consent)!=len(invitation_ids) or len(set(names))!=len(names) or login in names:
+        fail('Нет действующего согласия всех участников',403)
+    people=rows(db,"""SELECT DISTINCT ON (lower(login)) * FROM dorm_booking.users
+        WHERE organization_id=:org AND lower(login)=ANY(:logins) AND role='STUDENT'
+          AND deleted_at IS NULL AND status='ACTIVE' ORDER BY lower(login),id""",org=org,logins=names)
+    by_login={p['login'].lower():p for p in people}
+    if len(by_login)!=len(names) or any(p.get('gender') not in ('MALE','FEMALE') or p.get('gender')!=visitor.get('gender') for p in people):
+        fail('Совместное бронирование недоступно для выбранного состава',409)
+    return [by_login[n] for n in names]
+
+
+def catalog_consent_peers(db, visitor, old_id, ids, *, lock=False):
+    if old_id and ids:
+        fail('Выберите один способ совместного поиска',422)
+    if ids:
+        return joint_consent_peers(db,visitor,ids,lock=lock)
+    if old_id:
+        return [roommate_catalog_peer(db,visitor,old_id,lock=True) if lock else roommate_catalog_peer(db,visitor,old_id)]
+    return []
+
+
+class JointInviteIn(BaseModel):
+    login: str = Field(min_length=1,max_length=160)
+
+
+class JointInviteDecision(BaseModel):
+    decision: Literal['ACCEPT','DECLINE','REVOKE','DELETE']
+
+
+@app.get('/api/joint-booking/invitations')
+def list_joint_invites(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    login=u['login'].lower(); org=u['organization_id']
+    items=rows(db,"""SELECT id,CASE WHEN sender_login=:login THEN recipient_login ELSE sender_login END AS peer_login,
+        CASE WHEN sender_login=:login THEN 'OUTGOING' ELSE 'INCOMING' END AS direction,
+        status,created_at,expires_at,responded_at
+        FROM dorm_booking.joint_booking_invitations i WHERE organization_id=:org
+          AND (sender_login=:login OR recipient_login=:login)
+          AND ((status IN ('PENDING','ACCEPTED','REVOKED') AND expires_at>clock_timestamp())
+               OR (status='DECLINED' AND created_at>clock_timestamp()-interval '1 day'))
+          AND """+JOINT_INVITE_ANCHORS+" ORDER BY created_at DESC,id DESC",org=org,login=login)
+    return {'items':items,'max_people':joint_group_capacity(db,org)}
+
+
+@app.post('/api/joint-booking/invitations')
+def send_joint_invite(body:JointInviteIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    login=u['login'].lower(); target=body.login.strip().lower(); org=u['organization_id']
+    if not target or target==login: fail('Укажите логин другого студента',422)
+    # Serialize sends from this login; throttle even unknown/invalid targets.
+    db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':f'joint-invite:{org}','login':login})
+    maximum=joint_group_capacity(db,org)-1
+    # Expired links no longer occupy the unique slot. Attempts have a separate ledger.
+    db.execute(text("""DELETE FROM dorm_booking.joint_booking_invitations
+        WHERE organization_id=:org AND sender_login=:login AND status IN ('PENDING','ACCEPTED','REVOKED')
+          AND expires_at<=clock_timestamp()"""),{'org':org,'login':login})
+    # Revoke stale links for a previously archived account before reusing its login.
+    db.execute(text("""UPDATE dorm_booking.joint_booking_invitations i SET status='REVOKED',
+          responded_at=clock_timestamp(),expires_at=clock_timestamp()+interval '1 hour'
+        WHERE organization_id=:org AND sender_login=:login AND status IN ('PENDING','ACCEPTED')
+          AND NOT ("""+JOINT_INVITE_ANCHORS+")"),{'org':org,'login':login})
+    counts=row(db,"""SELECT (SELECT count(*) FROM dorm_booking.joint_booking_invite_attempts a
+          WHERE a.organization_id=:org AND a.sender_login=:login AND a.created_at>clock_timestamp()-interval '1 day') AS daily,
+        count(DISTINCT CASE WHEN sender_login=:login THEN recipient_login ELSE sender_login END)
+          FILTER(WHERE expires_at>clock_timestamp() AND (status='ACCEPTED' OR (status='PENDING' AND sender_login=:login))
+            AND ("""+JOINT_INVITE_ANCHORS+""")) AS active
+        FROM dorm_booking.joint_booking_invitations i WHERE organization_id=:org AND (sender_login=:login OR (recipient_login=:login AND status='ACCEPTED'))""",org=org,login=login)
+    if counts['daily']>=max(10,2*maximum): fail('Достигнут дневной лимит приглашений',429)
+    if counts['active']>=maximum: fail('Достигнут лимит приглашений. Отзовите ненужные приглашения.',409)
+    # Persist the attempt even when the recipient is invalid, so probing is throttled.
+    db.execute(text("""INSERT INTO dorm_booking.joint_booking_invite_attempts(organization_id,sender_login)
+        VALUES(:org,:login)"""),{'org':org,'login':login})
+    peer=row(db,"""SELECT id FROM dorm_booking.users WHERE organization_id=:org AND lower(login)=:target
+        AND role='STUDENT' AND status='ACTIVE' AND deleted_at IS NULL
+        AND gender=:gender AND gender IN ('MALE','FEMALE') ORDER BY id LIMIT 1""",
+        org=org,target=target,gender=u.get('gender'))
+    if not peer:
+        # Never search another organization: an unknown login and a login in
+        # another university deliberately get the same message. The attempt
+        # ledger and rate limit apply to both cases.
+        exists_here=scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.users
+            WHERE organization_id=:org AND lower(login)=:target AND deleted_at IS NULL)""",org=org,target=target)
+        db.commit()
+        if not exists_here:
+            fail('Данный логин отсутствует в системе. Проверьте корректность введённых данных.',409)
+        fail('Невозможно направить приглашение. Совместное бронирование доступно только активным студентам одного пола внутри вашей организации.',409)
+    db.execute(text("""INSERT INTO dorm_booking.joint_booking_invitations(organization_id,sender_user_id,sender_login,recipient_user_id,recipient_login)
+        VALUES(:org,:uid,:login,:peer,:target) ON CONFLICT DO NOTHING"""),{'org':org,'uid':u['id'],'login':login,'peer':peer['id'],'target':target})
+    db.commit()
+    return {'ok':True}
+
+
+@app.post('/api/joint-booking/invitations/{invitation_id}/decision')
+def decide_joint_invite(invitation_id:int,body:JointInviteDecision,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    login=u['login'].lower(); org=u['organization_id']
+    if body.decision=='DELETE':
+        # A participant may remove a revoked link for both parties. No active
+        # consent or other user's invitation can be deleted through this route.
+        changed=scalar(db,"""DELETE FROM dorm_booking.joint_booking_invitations i
+            WHERE id=:id AND organization_id=:org AND status='REVOKED'
+              AND (sender_login=:login OR recipient_login=:login)
+              AND """+JOINT_INVITE_ANCHORS+' RETURNING id',id=invitation_id,org=org,login=login)
+        if not changed: fail('Отозванное приглашение уже удалено или недоступно',409)
+        db.commit()
+        return {'ok':True}
+    if body.decision=='ACCEPT':
+        # Enforce the capacity on both sides, including inbound invitations.
+        # Take the same per-login locks as sends, in deterministic order.
+        invite=row(db,"""SELECT sender_login FROM dorm_booking.joint_booking_invitations i
+            WHERE id=:id AND organization_id=:org AND recipient_login=:login
+              AND status='PENDING' AND expires_at>clock_timestamp()
+              AND EXISTS(SELECT 1 FROM dorm_booking.users a WHERE a.id=i.sender_user_id AND a.gender=:gender AND a.gender IN ('MALE','FEMALE'))
+              AND """+JOINT_INVITE_ANCHORS,
+            id=invitation_id,org=org,login=login,gender=u.get('gender'))
+        if not invite: fail('Приглашение недоступно или срок ответа истёк',409)
+        sender=invite['sender_login']
+        for name in sorted({login,sender}):
+            db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':f'joint-invite:{org}','login':name})
+        max_peers=joint_group_capacity(db,org)-1
+        for name,other in ((login,sender),(sender,login)):
+            count=scalar(db,"""SELECT count(DISTINCT CASE WHEN sender_login=:login THEN recipient_login ELSE sender_login END)
+                FROM dorm_booking.joint_booking_invitations i WHERE organization_id=:org AND status='ACCEPTED' AND expires_at>clock_timestamp()
+                  AND ((sender_login=:login AND recipient_login<>:other) OR (recipient_login=:login AND sender_login<>:other))
+                  AND """+JOINT_INVITE_ANCHORS,org=org,login=name,other=other)
+            if count>=max_peers: fail('Достигнут лимит совместных приглашений',409)
+    if body.decision=='REVOKE':
+        condition="(sender_login=:login OR recipient_login=:login) AND status IN ('ACCEPTED','PENDING') AND expires_at>clock_timestamp()"
+        status='REVOKED'
+    else:
+        condition="recipient_login=:login AND status='PENDING' AND expires_at>clock_timestamp()"
+        status='ACCEPTED' if body.decision=='ACCEPT' else 'DECLINED'
+    if status=='ACCEPTED':
+        condition+=" AND EXISTS(SELECT 1 FROM dorm_booking.users a WHERE a.id=i.sender_user_id AND a.gender=:gender AND a.gender IN ('MALE','FEMALE'))"
+    changed=scalar(db,"""UPDATE dorm_booking.joint_booking_invitations i SET status=:status,responded_at=clock_timestamp(),
+        expires_at=CASE WHEN :status IN ('ACCEPTED','REVOKED') THEN clock_timestamp()+interval '1 hour' ELSE expires_at END,
+        recipient_user_id=CASE WHEN :status IN ('ACCEPTED','DECLINED') THEN :uid ELSE recipient_user_id END
+        WHERE id=:id AND organization_id=:org AND ("""+condition+') AND '+JOINT_INVITE_ANCHORS+' RETURNING id',
+        id=invitation_id,org=org,login=login,status=status,uid=u['id'],**({'gender':u.get('gender')} if status=='ACCEPTED' else {}))
+    if not changed: fail('Приглашение недоступно или срок ответа истёк',409)
+    db.commit()
+    return {'ok':True}
+
+
+def expire_joint_invite_links(db):
+    # Expired links cannot authorize a quote or booking even before this cleanup.
+    # Skip locked rows so a concurrent booking transaction is never interrupted.
+    db.execute(text("""DELETE FROM dorm_booking.joint_booking_invitations WHERE id IN (
+        SELECT id FROM dorm_booking.joint_booking_invitations
+        WHERE (status IN ('PENDING','ACCEPTED','REVOKED') AND expires_at<=clock_timestamp())
+           OR status='EXPIRED'
+           OR (status='DECLINED' AND created_at<=clock_timestamp()-interval '1 day')
+        FOR UPDATE SKIP LOCKED)"""))
+    db.execute(text("""DELETE FROM dorm_booking.joint_booking_invite_attempts
+        WHERE created_at<=clock_timestamp()-interval '1 day'"""))
+
+
+def joint_group_offers(offers, peer_offers, peer_logins):
+    """For each anchor, find a distinct-bed matching, not merely a count/intersection."""
+    indexes=[]
+    for candidates in peer_offers:
+        by_room={}
+        for o in candidates:
+            if o['mode']=='EXACT_BED':
+                by_room.setdefault((o['room_id'],o.get('_student_check_in')),set()).add(o['offer_id'])
+        indexes.append(by_room)
+    result=[]
+    for o in offers:
+        if o['mode']!='EXACT_BED': continue
+        key=(o['room_id'],o.get('_student_check_in'))
+        options=[index.get(key,set())-{o['offer_id']} for index in indexes]
+        if any(not opts for opts in options) or len(set().union(*options))<len(options): continue
+        owner={}
+        def augment(i,seen):
+            for bed in sorted(options[i]):
+                if bed in seen: continue
+                seen.add(bed)
+                if bed not in owner or augment(owner[bed],seen):
+                    owner[bed]=i
+                    return True
+            return False
+        if all(augment(i,set()) for i in sorted(range(len(options)),key=lambda i:len(options[i]))):
+            assigned={i:bed for bed,i in owner.items()}
+            result.append(dict(o,roommate_assignments=[{'login':name,'bed_id':assigned[i]} for i,name in enumerate(peer_logins)],
+                roommate_bed_ids=sorted(owner),roommate_login=peer_logins[0] if len(peer_logins)==1 else None,
+                roommate_options=[{'login':name,'bed_ids':sorted(options[i])} for i,name in enumerate(peer_logins)]))
+    return result
+
+
+def joint_room_offers(offers, peer_offers, peer_login):
+    # Two distinct physical beds in one room, same arrival day. Each person's
+    # own ticket/tariff and complete technical period were checked independently.
+    by_room = {}
+    for other in peer_offers:
+        if other['mode']=='EXACT_BED':
+            by_room.setdefault((other['room_id'], other.get('_student_check_in')), []).append(other)
+    result=[]
+    for offer in offers:
+        if offer['mode']!='EXACT_BED': continue
+        matches=[other for other in by_room.get((offer['room_id'],offer.get('_student_check_in')), [])
+                 if other['offer_id']!=offer['offer_id']]
+        if matches:
+            result.append(dict(offer, roommate_login=peer_login,
+                roommate_bed_ids=[other['offer_id'] for other in matches],
+                roommate_options=[{'login':peer_login,'bed_ids':sorted({other['offer_id'] for other in matches})}]))
+    return result
+
+
+def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_media=False, request_cache=None):
     verify_catalog_student_card(visitor, f.student_card_id)
+    if (f.roommate_invitation_id or f.joint_invitation_ids) and joint is None:
+        joint = JointCatalogContext(db)
+    if request_cache is None:
+        request_cache = {}
+    def once(key, load):
+        if joint is not None:
+            return joint.once(key,load)
+        if key not in request_cache:
+            request_cache[key] = load()
+        return request_cache[key]
+    def regular_offers(parameters):
+        p = dict(parameters)
+        broad = request_cache.get('broad_display', False)
+        if broad:
+            p.update(district=None,building_id=None,category_id=None,capacity=None,
+                     min_capacity=None,max_capacity=None,min_price=0,max_price=None)
+        # Student scans are scoped to one owner and have a non-null access org.
+        # Use the same set-based occupancy/gender/access query as joint search.
+        scoped = (visitor is not None and visitor.get('role') == 'STUDENT'
+                  and p['organization_id'] is not None and p['access_org'] is not None
+                  and not p['partner_scope'])
+        exact = JOINT_CATALOG_EXACT if scoped else CATALOG_EXACT
+        key = ('regular_offers', tuple(sorted(p.items())))
+        data = once(key, lambda: rows(db, broad_catalog_sql(exact) if broad else exact, **p) +
+                    [x for x in rows(db, broad_catalog_sql(CATALOG_QUOTA) if broad else CATALOG_QUOTA, **p)
+                     if x['free_quantity'] > 0])
+        return [dict(o) for o in data if not broad or catalog_display_match(o,parameters)]
+    peers = once(('peers',f.roommate_invitation_id,tuple(f.joint_invitation_ids)),lambda: catalog_consent_peers(db,visitor,f.roommate_invitation_id,f.joint_invitation_ids)) if f.roommate_invitation_id or f.joint_invitation_ids else []
+    peer = peers[0] if peers else None  # preserve legacy pair presentation/logic
+    if peers:
+        occupied_login = once(('occupied_pair',),lambda: scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+            JOIN dorm_booking.users p ON p.id=bk.person_user_id
+            WHERE p.organization_id=:org AND lower(p.login)=ANY(:logins)
+              AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)""",
+            org=visitor['organization_id'],logins=[visitor['login'].lower(),*[p['login'].lower() for p in peers]]))
+    else:
+        occupied_login = False
     if visitor is None:
         # Public visitors can browse building locations, not availability,
         # physical beds, tariff prices, or any offers. Ignore availability filters.
@@ -1863,89 +2346,168 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
                 path = by_building.get(b['id'])
                 b['photo_url'] = media_location(path) if path else None
         return {'buildings':public_buildings, 'public_only':True}
-    start, finish, profile_ok = personal_view_period(db, visitor, f.check_in, f.check_out)
-    if finish <= start:
-        fail('Дата выезда должна быть позже заселения')
-    if f.min_capacity and f.max_capacity and f.min_capacity > f.max_capacity:
-        fail('Неверный диапазон вместимости', 422)
-    occupant = (visitor.get('education_basis') if visitor and visitor['role'] == 'STUDENT' else 'GUEST' if visitor and visitor['role'] == 'GUEST' else None)
-    # Staff see the unsegmented inventory. User-facing gender/citizenship
-    # restrictions apply only to STUDENT/GUEST, never ORG_ADMIN/PLATFORM_ADMIN.
-    gender = visitor.get('gender') if visitor and visitor['role'] in ('STUDENT','GUEST') else (f.gender if not visitor and f.gender in ('MALE','FEMALE') else None)
-    is_guest = bool(visitor and visitor['role'] == 'GUEST')
-    # Organization administrators must see ONLY their own university in both
-    # the map and the counts, regardless of client-supplied city/org filters.
-    if visitor and visitor['role'] == 'ORG_ADMIN':
+    is_student = bool(visitor and visitor.get('role') == 'STUDENT')
+    if is_student:
+        home_rules = once(('home_rules',visitor['organization_id']),lambda: row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+            budget_requires_study_end,require_student_dormitory_assignment
+            FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=visitor['organization_id'])) or {}
+        today = once(('today',),lambda: clock_date(db))
+        earliest_start, latest_start = booking_start_window(today, home_rules)
+        if f.check_in is not None and not earliest_start <= f.check_in <= latest_start:
+            fail(f'Дата заселения должна быть в диапазоне {earliest_start.isoformat()} — {latest_start.isoformat()} согласно правилам организации.', 422)
+        default_start = earliest_start
+        placement_enabled = bool(home_rules.get('require_student_dormitory_assignment'))
+        start = f.check_in or default_start
+        restriction = once(('restriction',visitor['id']),lambda: student_restriction(db, visitor))
+        gender = visitor.get('gender')
+        is_guest = False
         selected_org = visitor['organization_id']
         selected_city = None
-    else:
-        selected_org = visitor['organization_id'] if visitor and visitor['role'] in ('STUDENT', 'GUEST') else (None if f.city else f.organization_id)
-        selected_city = None if visitor['role'] in ('STUDENT','GUEST') else f.city
-    partner_scope = visitor['role'] in ('STUDENT','GUEST')
-    args = dict(partner_scope=partner_scope,organization_id=selected_org, city=selected_city, guest_only=is_guest, district=f.district, building_id=f.building_id,
-                category_id=f.category_id, capacity=f.capacity,
-                min_capacity=f.min_capacity, max_capacity=f.max_capacity,
-                gender=gender, min_price=f.min_price,
-                max_price=f.max_price, occupant=occupant, citizenship=(visitor.get('citizenship_category') if visitor and visitor['role'] in ('STUDENT','GUEST') else None), start=start, finish=finish)
-    restriction = student_restriction(db, visitor)
-    placement = student_settlement_policy(db, visitor) if visitor and visitor.get('role') == 'STUDENT' else {'enabled': False}
-    placement_period_ok = (not placement.get('enabled') or student_settlement_period_allowed(placement, start, finish))
-    allowed_settlement_categories = set(placement.get('categories') or ())
-    def collect_offer_rows(parameters):
-        return rows(db, CATALOG_EXACT, **parameters) + [x for x in rows(db, CATALOG_QUOTA, **parameters) if x['free_quantity'] > 0]
-    partner_periods = {}
-    partner_hosts = rows(db, """SELECT DISTINCT pa.host_organization_id AS id
-        FROM dorm_booking.partner_invitations m
-        JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
-        WHERE m.university_id=:org AND dorm_booking.partner_can_book(:org,pa.host_organization_id)
-          AND pa.host_organization_id<>:org""", org=selected_org) if visitor and visitor.get('role') == 'STUDENT' else []
-
-    def collect_partner_offers():
-        partner_offers = []
+        partner_scope = True
+        args = dict(partner_scope=False,organization_id=selected_org,city=None,guest_only=False,access_org=selected_org,
+            district=f.district,building_id=f.building_id,category_id=f.category_id,
+            capacity=f.capacity,min_capacity=f.min_capacity,max_capacity=f.max_capacity,
+            gender=gender,min_price=f.min_price,max_price=f.max_price,
+            occupant=None,citizenship=None,start=start,finish=start+timedelta(days=30))
+        def collect_offer_rows(parameters):
+            if joint is not None:
+                if occupied_login or f.mode == 'QUOTA':
+                    return []
+                return joint.offers(parameters)
+            return regular_offers(parameters)
+        if restriction:
+            home_candidates = []
+        elif f.check_in is None:
+            home_candidates = once(('candidates_default',visitor['id'],default_start),lambda: student_login_catalog_candidates(db,visitor,default_start))
+        else:
+            home_candidates = once(('candidates',visitor['id'],start),lambda: student_login_booking_candidates(db,visitor,start))
+        home_periods = {}
+        offer_by_key = {}
+        if not restriction:
+            for candidate in home_candidates:
+                card = candidate['card']
+                if (peer or raw_offers) and card.get('gender') != gender: continue
+                card_policy = candidate['policy']
+                params = dict(args, occupant=card['education_basis'],
+                    citizenship=card['citizenship_category'],start=candidate['start'],finish=candidate['finish'])
+                for offer in collect_offer_rows(params):
+                    building_info = {'organization_id':offer['organization_id'],
+                        'settlement_category':offer.get('settlement_category'),'gender_policy':'ANY'}
+                    allowed, _reason = student_card_building_permission(card,building_info,card_policy,today)
+                    if not allowed:
+                        continue
+                    key = (offer['mode'],offer['offer_id'])
+                    existing = offer_by_key.get(key)
+                    if existing is None or candidate['finish'] > existing['_student_check_out'] or (
+                            candidate['finish'] == existing['_student_check_out'] and candidate['start'] < existing['_student_check_in']):
+                        offer_by_key[key] = dict(offer,_student_check_in=candidate['start'],_student_check_out=candidate['finish'])
+                    previous = home_periods.get(offer['building_id'])
+                    if previous is None or candidate['finish'] > previous[1] or (
+                            candidate['finish'] == previous[1] and candidate['start'] < previous[0]):
+                        home_periods[offer['building_id']] = (candidate['start'],candidate['finish'])
+        if joint is not None:
+            partner_hosts = once(('partner_hosts',selected_org),lambda: rows(db, """WITH hosts AS MATERIALIZED (
+                SELECT pa.host_organization_id AS id FROM dorm_booking.partner_invitations m
+                JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
+                WHERE m.university_id=:org AND pa.host_organization_id<>:org
+                UNION SELECT owner_id FROM dorm_booking.university_bed_transfers WHERE recipient_id=:org
+                ) SELECT id FROM hosts WHERE dorm_booking.partner_can_book(:org,id)""",org=selected_org))
+        else:
+            partner_hosts = once(('regular_partner_hosts',selected_org),lambda: rows(db, """SELECT DISTINCT pa.host_organization_id AS id
+                FROM dorm_booking.partner_invitations m
+                JOIN dorm_booking.partner_applications pa ON pa.id=m.application_id
+                WHERE m.university_id=:org AND dorm_booking.partner_can_book(:org,pa.host_organization_id)
+                  AND pa.host_organization_id<>:org
+                UNION SELECT DISTINCT owner_id AS id FROM dorm_booking.university_bed_transfers
+                WHERE recipient_id=:org AND dorm_booking.partner_can_book(:org,owner_id)""", org=selected_org))
+        partner_periods = {}
         for host in partner_hosts:
             host_id = int(host['id'])
-            partner_start, partner_finish, partner_ok = personal_view_period(
-                db, visitor, f.check_in, f.check_out, host_org_id=host_id)
-            partner_periods[host_id] = (partner_start, partner_finish)
-            if partner_ok and scalar(db, 'SELECT dorm_booking.partner_can_book(:org,:host)',
-                                     org=selected_org, host=host_id):
-                partner_offers.extend(collect_offer_rows(dict(args, organization_id=host_id,
-                    partner_scope=False, start=partner_start, finish=partner_finish)))
-        return partner_offers
-
-    if placement.get('enabled'):
-        # Home inventory follows the selected card's assigned categories and period.
-        # A login-wide violation suppresses only this organization's own inventory.
-        offers = ([o for o in collect_offer_rows(dict(args, partner_scope=False))
-                   if o.get('settlement_category') in allowed_settlement_categories]
-                  if profile_ok and placement_period_ok and not restriction else [])
-        # Partner inventory remains available under the partner's own rules,
-        # including when the student is prohibited from the home university's dorms.
-        offers.extend(collect_partner_offers())
-    elif restriction:
-        # Without the allocation policy, still expose partner offers to a student
-        # whose home-organization settlement is prohibited.
-        offers = collect_partner_offers()
+            host_rules = once(('host_rules',host_id),lambda: row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+                guest_max_days,budget_requires_study_end,require_student_dormitory_assignment
+                FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=host_id))
+            if not host_rules or not once(('partner_allowed',selected_org,host_id),lambda: scalar(db,'SELECT dorm_booking.partner_can_book(:org,:host)',
+                                             org=selected_org,host=host_id)):
+                continue
+            partner_min_days = int(host_rules.get('start_min_days') if host_rules.get('start_min_days') is not None else 1)
+            partner_start = f.check_in or (today + timedelta(days=partner_min_days))
+            partner_candidates = once(('partner_candidates',visitor['id'],partner_start,host_id),lambda: student_login_booking_candidates(db,visitor,partner_start,host_org_id=host_id))
+            if not partner_candidates:
+                continue
+            max_finish = partner_candidates[0]['finish']
+            partner_periods[host_id] = (partner_start,max_finish)
+            for candidate in partner_candidates:
+                card = candidate['card']
+                if (peer or raw_offers) and card.get('gender') != gender: continue
+                params = dict(args,organization_id=host_id,partner_scope=False,
+                    occupant=card['education_basis'],citizenship=card['citizenship_category'],
+                    start=partner_start,finish=candidate['finish'])
+                for offer in collect_offer_rows(params):
+                    key = (offer['mode'],offer['offer_id'])
+                    existing = offer_by_key.get(key)
+                    if existing is None or candidate['finish'] > existing['_student_check_out'] or (
+                            candidate['finish'] == existing['_student_check_out'] and partner_start < existing['_student_check_in']):
+                        offer_by_key[key] = dict(offer,_student_check_in=partner_start,_student_check_out=candidate['finish'])
+        offers = list(offer_by_key.values())
+        all_periods = list(home_periods.values()) + list(partner_periods.values())
+        start = min((period[0] for period in all_periods),default=start)
+        finish = max((period[1] for period in all_periods),default=start + timedelta(days=30))
+        profile_ok = bool(home_candidates or partner_periods)
+        placement = {'enabled':placement_enabled,
+            'categories':tuple(sorted({category for candidate in home_candidates for category in candidate['policy'].get('categories',())})),
+            'start_date':min((candidate['policy']['start_date'] for candidate in home_candidates if candidate['policy'].get('start_date')),default=None),
+            'end_date':max((candidate['policy']['end_date'] for candidate in home_candidates if candidate['policy'].get('end_date')),default=None)}
+        placement_period_ok = bool(home_candidates and not restriction)
     else:
+        start, finish, profile_ok = personal_view_period(db, visitor, f.check_in, f.check_out)
+        if finish <= start:
+            fail('Дата выезда должна быть позже заселения')
+        occupant = ('GUEST' if visitor and visitor['role'] == 'GUEST' else None)
+        gender = visitor.get('gender') if visitor and visitor['role'] in ('STUDENT','GUEST') else (f.gender if not visitor and f.gender in ('MALE','FEMALE') else None)
+        is_guest = bool(visitor and visitor['role'] == 'GUEST')
+        if visitor and visitor['role'] == 'ORG_ADMIN':
+            selected_org = visitor['organization_id']
+            selected_city = None
+        else:
+            selected_org = visitor['organization_id'] if visitor and visitor['role'] in ('STUDENT', 'GUEST') else (None if f.city else f.organization_id)
+            selected_city = None if visitor and visitor['role'] in ('STUDENT','GUEST') else f.city
+        partner_scope = bool(visitor and visitor['role'] in ('STUDENT','GUEST'))
+        args = dict(partner_scope=partner_scope,organization_id=selected_org, city=selected_city, guest_only=is_guest,access_org=selected_org if is_guest else None, district=f.district, building_id=f.building_id,
+                    category_id=f.category_id, capacity=f.capacity,
+                    min_capacity=f.min_capacity, max_capacity=f.max_capacity,
+                    gender=gender, min_price=f.min_price,
+                    max_price=f.max_price, occupant=occupant, citizenship=(visitor.get('citizenship_category') if visitor and visitor['role']=='GUEST' else None), start=start, finish=finish)
+        restriction = {}
+        placement = {'enabled':False}
+        placement_period_ok = True
+        def collect_offer_rows(parameters):
+            return regular_offers(parameters)
         offers = collect_offer_rows(args) if profile_ok else []
+        partner_periods = {}
+        home_periods = {}
+    if f.min_capacity and f.max_capacity and f.min_capacity > f.max_capacity:
+        fail('Неверный диапазон вместимости', 422)
     if f.mode in ('QUOTA', 'EXACT_BED'):
         offers = [o for o in offers if o['mode'] == f.mode]
     # Amenities are inherited from category, building, or room; require all selected definitions.
-    if f.amenities:
-        definitions = rows(db, """SELECT id,lower(code) AS code FROM dorm_booking.amenity_definitions
-           WHERE lower(code)=ANY(:codes) AND is_active""", codes=[x.lower() for x in f.amenities])
-        by_code = {x['code']:x['id'] for x in definitions}
-        def has_amenity(offer, wanted):
-            did = by_code.get(wanted.lower())
-            if did is None:
-                return False
-            return scalar(db, """SELECT 1 FROM dorm_booking.amenity_values av
-                WHERE av.amenity_id=:a AND av.is_present AND av.organization_id=:o
-                  AND (av.building_id=:building OR av.comfort_category_id=:category OR
-                       (CAST(:room AS BIGINT) IS NOT NULL AND av.room_id=:room)) LIMIT 1""",
-                          a=did,o=offer['organization_id'], building=offer['building_id'],
-                          category=offer['category_id'], room=offer.get('room_id')) == 1
-        offers = [o for o in offers if all(has_amenity(o,a) for a in f.amenities)]
+    if f.amenities and joint is not None:
+        offers = joint.filter_amenities(offers,f.amenities)
+    elif f.amenities:
+        offers = once(('regular_amenity_context',),lambda: JointCatalogContext(db)).filter_amenities(offers,f.amenities)
+    if raw_offers:
+        return offers
+    if peer:
+        # Active applications exclude the pair even when the ordinary catalog
+        # would still list inventory for browsing.
+        if occupied_login or not offers:
+            offers=[]
+        else:
+            other_offers=[_catalog(f.model_copy(update={'roommate_invitation_id':None,'joint_invitation_ids':[],'student_card_id':None,
+                'faculty_id':None,'mode':'EXACT_BED','available_only':True}),request,db,person,raw_offers=True,joint=joint) for person in peers]
+            if len(peers)==1:
+                offers=joint_room_offers(offers,other_offers[0],peer['login'])
+            else:
+                offers=joint_group_offers(offers,other_offers,[person['login'] for person in peers])
     sort = f.sort if f.sort in ('price_asc','price_desc','free_asc','free_desc') else 'price_asc'
     counts = {}
     for offer in offers:
@@ -1965,23 +2527,52 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
         building['free'] += o.get('free_quantity') or 1
         building['min_price'] = min(building['min_price'],float(o['monthly_amount']))
         building['offers'].append(o)
+        if is_student:
+            current_period = building.get('check_out')
+            offer_finish = o.get('_student_check_out')
+            offer_start = o.get('_student_check_in')
+            if current_period is None or (offer_finish and offer_finish > current_period) or (
+                    offer_finish == current_period and offer_start and offer_start < building.get('check_in',offer_start)):
+                building['check_in'] = offer_start or start
+                building['check_out'] = offer_finish or finish
     # Show genuine published SPbGU buildings even before rooms/beds/tariffs are imported.
     # No synthetic availability: such buildings have free=0 and min_price=None.
     additional = []
-    if restriction or not f.available_only:
+    if not peer and (restriction or not f.available_only):
         additional = rows(db,"""SELECT bu.id,bu.organization_id,bu.name,bu.address,bu.district,
           bu.latitude,bu.longitude,bu.description,bu.settlement_category, org.brand_primary_color AS organization_primary_color,
           org.brand_logo_url AS organization_logo_url,org.short_name AS organization_short_name,org.name AS organization_name,
-          (SELECT pa.organization_type FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=org.id) AS partner_type FROM dorm_booking.buildings bu
+          CASE WHEN org.organization_type='UNIVERSITY' AND CAST(:organization_id AS bigint) IS NOT NULL AND org.id<>:organization_id THEN 'UNIVERSITY' ELSE (SELECT pa.organization_type FROM dorm_booking.partner_applications pa WHERE pa.host_organization_id=org.id) END AS partner_type FROM dorm_booking.buildings bu
           JOIN dorm_booking.organizations org ON org.id=bu.organization_id
           WHERE bu.status='ACTIVE' AND org.status='ACTIVE' AND org.platform_blocked_at IS NULL
-          AND (CAST(:organization_id AS BIGINT) IS NULL OR bu.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:organization_id,bu.organization_id)))
+          AND (CAST(:organization_id AS BIGINT) IS NULL OR bu.organization_id=:organization_id OR (CAST(:partner_scope AS boolean) AND dorm_booking.building_can_book(:organization_id,bu.id,:guest_only)))
           AND (CAST(:city AS TEXT) IS NULL OR org.city=:city)
           AND (CAST(:guest_only AS BOOLEAN) = FALSE OR bu.allow_guests)
           AND (CAST(:building_id AS BIGINT) IS NULL OR bu.id=:building_id)
           AND (CAST(:district AS TEXT) IS NULL OR bu.district=:district)
           ORDER BY bu.name""",partner_scope=partner_scope,organization_id=selected_org,city=selected_city,guest_only=is_guest,building_id=f.building_id,district=f.district)
-        if placement.get('enabled') and not restriction:
+        if is_student:
+            eligible_additional = []
+            for building in additional:
+                if building['organization_id'] == selected_org:
+                    if restriction:
+                        continue
+                    candidates = (student_login_catalog_candidates(db,visitor,default_start,building_id=building['id'])
+                                  if f.check_in is None else
+                                  student_login_booking_candidates(db,visitor,start,building_id=building['id']))
+                    if not candidates:
+                        continue
+                    building['_student_check_in'] = candidates[0]['start']
+                    building['_student_check_out'] = candidates[0]['finish']
+                else:
+                    partner_period = partner_periods.get(building['organization_id'])
+                    if not partner_period:
+                        continue
+                    building['_student_check_in'] = partner_period[0]
+                    building['_student_check_out'] = partner_period[1]
+                eligible_additional.append(building)
+            additional = eligible_additional
+        elif placement.get('enabled') and not restriction:
             today = clock_date(db)
             additional = [b for b in additional if b['organization_id'] != selected_org or
                           (b.get('settlement_category') in allowed_settlement_categories and placement.get('start_date')
@@ -1989,15 +2580,39 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
     for b in additional:
         if (b['id'] not in buildings
                 and (restriction or (f.category_id is None and f.capacity is None
-                and f.min_capacity is None and f.max_capacity is None and not f.amenities))):
+                and f.min_capacity is None and f.max_capacity is None and not f.amenities
+                and f.min_price == 0 and f.max_price >= 20000))):
             buildings[b['id']] = dict(**b,free=0,min_price=None,offers=[],price_unit='MONTH')
     result = list(buildings.values())
-    if placement.get('enabled'):
+    if f.faculty_id is not None:
+        faculty = next((item for item in once(('faculty_directory',visitor['organization_id']),lambda: faculty_directory(db, visitor['organization_id']))
+                        if item['id'] == f.faculty_id), None) if visitor.get('organization_id') else None
+        if faculty is None:
+            fail('Факультет не найден в вашей организации', 422)
+        result = [b for b in result if catalog_near_faculty(b, faculty)]
+        included = {b['id'] for b in result}
+        offers = [o for o in offers if o['building_id'] in included]
+    if is_student:
+        for item in result:
+            if item['organization_id'] == selected_org:
+                period = home_periods.get(item['id'])
+                if period is None and item.get('_student_check_out'):
+                    period = (item.get('_student_check_in') or start,item['_student_check_out'])
+            else:
+                period = partner_periods.get(item['organization_id'])
+            if period and not peer:
+                item['check_in'],item['check_out'] = period
+            item.pop('_student_check_in',None)
+            item.pop('_student_check_out',None)
+            for offer in item.get('offers',[]):
+                offer.pop('_student_check_in',None)
+                offer.pop('_student_check_out',None)
+    elif placement.get('enabled'):
         for item in result:
             item['check_in'], item['check_out'] = ((start, finish) if item['organization_id'] == selected_org
                                                   else partner_periods.get(item['organization_id'], (start, finish)))
     # Real photographs only. Never substitute images of a different building.
-    if result:
+    if result and not skip_media:
         photos = rows(db, """SELECT DISTINCT ON (building_id) building_id,relative_path
           FROM dorm_booking.media_files WHERE building_id=ANY(:ids)
           ORDER BY building_id,is_primary DESC,sort_order,id""", ids=[b['id'] for b in result])
@@ -2005,7 +2620,7 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
         for item in result:
             path = by_building.get(item['id'])
             item['photo_url'] = media_location(path) if path else None
-    if offers:
+    if offers and not skip_media and not (peer and f.include_facets):
         category_ids=sorted({o['category_id'] for o in offers if o.get('category_id') is not None})
         if category_ids:
             images=rows(db,"""SELECT organization_id,comfort_category_id,relative_path,original_filename
@@ -2021,7 +2636,11 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
                     for o in building.get('offers',[]) if (building['organization_id'],o.get('category_id')) in grouped}
     result.sort(key=lambda b: (b['min_price'] if b['min_price'] is not None else float('inf')) if sort.startswith('price') else b['free'],reverse=sort.endswith('desc'))
     placement_message = None
-    if placement.get('enabled') and not placement_period_ok:
+    if is_student and placement.get('enabled') and not placement_period_ok:
+        placement_message = ('Ни по одному активному студенческому билету не назначен доступ к общежитиям вашей организации на выбранный период. Обратитесь к администратору.'
+                             if not placement.get('categories') else
+                             'Выбранная дата или период проживания не входит ни в один доступный период по вашим студенческим билетам.')
+    elif placement.get('enabled') and not placement_period_ok:
         if not placement.get('categories'):
             placement_message = None
         elif not placement.get('start_date') or not placement.get('end_date'):
@@ -2034,10 +2653,140 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
                              + ' Партнёрские общежития доступны для бронирования по правилам партнёров.')
     return {'buildings':result,'offers_count':len(offers),'total_free':sum(b['free'] for b in result),
             'check_in':start,'check_out':finish,'sort':sort,
-            'student_card_id':visitor['id'] if visitor.get('role')=='STUDENT' else None,
+            'student_card_id':None,
+            'roommate_login':peer['login'] if peer and len(peers)==1 else None,
+            'roommate_logins':[p['login'] for p in peers],
             'placement_restriction':{'enabled':bool(placement.get('enabled') or restriction),
                 'eligible':bool(placement_period_ok and not restriction),'message':placement_message,
                 'settlement_blocked':bool(restriction)}}
+
+
+@app.post('/api/catalog/facets')
+def catalog_facets(f: SearchFilters, request: Request, db: Session = Depends(db_session)):
+    """Return each catalog filter's choices using every other active filter.
+
+    Reuse the authoritative catalog query so the facet choices follow the same
+    ticket-wide permissions, partner rules, dates, inventory and tariff rules
+    as the actual search results.
+    """
+    visitor = context_user(request, db)
+    if visitor is None:
+        fail('Требуется вход в систему', 401)
+
+    return _catalog_facets(f, request, db, visitor,
+        joint=JointCatalogContext(db,broad=True) if (f.roommate_invitation_id or f.joint_invitation_ids) else None,
+        request_cache={'broad_display':True})
+
+
+def _catalog_facets(f, request, db, visitor, *, joint=None, request_cache=None, initial_result=None):
+    searches = {f.model_dump_json(): initial_result} if initial_result is not None else {}
+    if request_cache is None:
+        request_cache = {}
+    def search_without(**changes):
+        filters = f.model_copy(update=changes)
+        key = filters.model_dump_json()
+        if key not in searches:
+            # Reuse identical variants (e.g. removing an unset filter).
+            searches[key] = _catalog(filters,request,db,visitor,joint=joint,skip_media=True,request_cache=request_cache)
+        return searches[key]
+
+    district_result = search_without(district=None)
+    building_result = search_without(building_id=None)
+    category_result = search_without(category_id=None)
+    amenity_result = search_without(amenities=[])
+    capacity_result = search_without(min_capacity=None, max_capacity=None)
+    price_result = search_without(min_price=0, max_price=999999)
+
+    def offer_rows(result):
+        return [offer for building in result.get('buildings', [])
+                for offer in building.get('offers', [])]
+
+    def building_options(result):
+        return sorted(({'id': b['id'], 'name': b['name'],
+                        'organization_id': b.get('organization_id'),
+                        'district': b.get('district'),
+                        'latitude': b.get('latitude'), 'longitude': b.get('longitude')}
+                       for b in result.get('buildings', [])),
+                      key=lambda b: (str(b.get('name') or '').casefold(), int(b['id'])))
+
+    category_by_id = {}
+    for offer in offer_rows(category_result):
+        if offer.get('category_id') is not None:
+            category_by_id[int(offer['category_id'])] = {
+                'id': int(offer['category_id']), 'name': offer.get('category_name') or 'Без категории'}
+
+    amenity_offers = offer_rows(amenity_result)
+    organization_ids = sorted({int(o['organization_id']) for o in amenity_offers
+                               if o.get('organization_id') is not None})
+    building_ids = sorted({int(o['building_id']) for o in amenity_offers
+                           if o.get('building_id') is not None})
+    category_ids = sorted({int(o['category_id']) for o in amenity_offers
+                           if o.get('category_id') is not None})
+    room_ids = sorted({int(o['room_id']) for o in amenity_offers
+                       if o.get('room_id') is not None})
+    amenities = []
+    if organization_ids and (building_ids or category_ids or room_ids):
+        amenities = rows(db, """SELECT DISTINCT a.id,a.code,a.name,a.amenity_group, av.organization_id,
+                av.building_id,av.comfort_category_id,av.room_id
+            FROM dorm_booking.amenity_definitions a
+            JOIN dorm_booking.amenity_values av ON av.amenity_id=a.id
+            WHERE a.is_active AND av.is_present
+              AND av.organization_id=ANY(:organizations)
+              AND ((av.building_id IS NOT NULL AND av.building_id=ANY(:buildings))
+                OR (av.comfort_category_id IS NOT NULL AND av.comfort_category_id=ANY(:categories))
+                OR (av.room_id IS NOT NULL AND av.room_id=ANY(:rooms)))
+            ORDER BY a.name,a.id""", organizations=organization_ids,
+            buildings=building_ids, categories=category_ids, rooms=room_ids)
+
+    wanted = {code.lower() for code in f.amenities}
+    amenity_by_code = {}
+    amenity_index = {}
+    for a in amenities:
+        for key in ('building_id','comfort_category_id','room_id'):
+            if a[key] is not None:
+                amenity_index.setdefault((a['organization_id'],key,a[key]),{})[a['code'].lower()] = a
+    for offer in amenity_offers:
+        org = offer['organization_id']
+        present = dict(amenity_index.get((org,'building_id',offer['building_id']),{}))
+        present.update(amenity_index.get((org,'comfort_category_id',offer.get('category_id')),{}))
+        present.update(amenity_index.get((org,'room_id',offer.get('room_id')),{}))
+        if wanted.issubset(present):
+            amenity_by_code.update(present)
+    amenities = [{key: a[key] for key in ('id','code','name','amenity_group')}
+                 for a in sorted(amenity_by_code.values(), key=lambda item: item['name'].casefold())]
+    faculty_options = None
+    if visitor.get('organization_id'):
+        directory = (joint.once(('faculty_directory',visitor['organization_id']),lambda: faculty_directory(db, visitor['organization_id']))
+                     if joint is not None else request_cache.get(('faculty_directory',visitor['organization_id'])))
+        if directory is None:
+            directory = faculty_directory(db, visitor['organization_id'])
+        faculty_options = []
+        if directory:
+            faculty_result = search_without(faculty_id=None)
+            faculty_options = [item['id'] for item in directory
+                               if any(catalog_near_faculty(b,item) for b in faculty_result.get('buildings', []))]
+
+    capacity_values = sorted({int(o['capacity']) for o in offer_rows(capacity_result)
+                              if o.get('capacity') is not None})
+    prices = [float(o['monthly_amount']) for o in offer_rows(price_result)
+              if o.get('monthly_amount') is not None]
+    districts = sorted({b['district'] for b in district_result.get('buildings', [])
+                        if b.get('district')}, key=lambda value: value.casefold())
+
+    return {
+        'districts': districts,
+        'faculty_ids': faculty_options,
+        'buildings': building_options(building_result),
+        'categories': sorted(category_by_id.values(), key=lambda item: item['name'].casefold()),
+        'amenities': amenities,
+        **({'base_amenities': rows(db, """SELECT id,code,name,amenity_group
+            FROM dorm_booking.amenity_definitions WHERE is_active
+            AND (organization_id IS NULL OR organization_id=:org) ORDER BY name,id""",
+            org=visitor['organization_id'])} if joint is not None else {}),
+        'capacities': capacity_values,
+        'price_min': min(prices) if prices else None,
+        'price_max': max(prices) if prices else None,
+    }
 
 
 @app.get('/api/catalog/filters')
@@ -2058,17 +2807,32 @@ def catalog_filters(organization_id: Optional[int] = None, city: Optional[str] =
         JOIN dorm_booking.organizations o ON o.id=b.organization_id
         WHERE b.status='ACTIVE' AND o.status='ACTIVE'
           AND o.platform_blocked_at IS NULL
-          AND (CAST(:org AS BIGINT) IS NULL OR b.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,b.organization_id)))
+          AND (CAST(:org AS BIGINT) IS NULL OR b.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.building_can_book(:org,b.id,:guest)))
           AND (CAST(:city AS TEXT) IS NULL OR o.city=:city)
-        ORDER BY o.short_name,b.name,b.id""", org=organization_id,city=city,partner_scope=partner_scope)
+        ORDER BY o.short_name,b.name,b.id""", org=organization_id,city=city,partner_scope=partner_scope,guest=bool(visitor and visitor['role']=='GUEST'))
     # The public facet set includes only public information. Organizations
     # without buildings are still selectable through the public organizations list.
+    placement_enabled = False
     if visitor and visitor.get('role') == 'STUDENT':
-        placement = student_settlement_policy(db, visitor)
-        if placement.get('enabled') and not student_restriction(db, visitor):
-            allowed_categories = set(placement.get('categories') or ())
-            visible_buildings = [b for b in visible_buildings if b['organization_id'] != visitor['organization_id'] or
-                                 b.get('settlement_category') in allowed_categories]
+        rules = row(db, """SELECT start_min_days,require_student_dormitory_assignment
+            FROM dorm_booking.booking_rules WHERE organization_id=:org""",org=visitor['organization_id']) or {}
+        placement_enabled = bool(rules.get('require_student_dormitory_assignment'))
+        start = clock_date(db) + timedelta(days=int(rules.get('start_min_days') if rules.get('start_min_days') is not None else 1))
+        restriction = student_restriction(db,visitor)
+        eligible_buildings = []
+        for building in visible_buildings:
+            if building['organization_id'] == visitor['organization_id']:
+                if restriction:
+                    continue
+                if student_login_catalog_candidates(db,visitor,start,building_id=building['id']):
+                    eligible_buildings.append(building)
+            else:
+                host = int(building['organization_id'])
+                host_rules = row(db,"SELECT start_min_days FROM dorm_booking.booking_rules WHERE organization_id=:org",org=host) or {}
+                host_start = clock_date(db) + timedelta(days=int(host_rules.get('start_min_days') if host_rules.get('start_min_days') is not None else 1))
+                if student_login_catalog_candidates(db,visitor,host_start,host_org_id=host):
+                    eligible_buildings.append(building)
+        visible_buildings = eligible_buildings
     organizations = (rows(db, """SELECT o.id,COALESCE(NULLIF(o.short_name,''),o.name) AS name,o.city
         FROM dorm_booking.organizations o
         WHERE o.status='ACTIVE' AND o.platform_blocked_at IS NULL
@@ -2081,9 +2845,9 @@ def catalog_filters(organization_id: Optional[int] = None, city: Optional[str] =
              FROM dorm_booking.comfort_categories c
              JOIN dorm_booking.organizations o ON o.id=c.organization_id
              WHERE c.is_active AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
-               AND (CAST(:org AS BIGINT) IS NULL OR c.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,c.organization_id)))
-             ORDER BY c.name""", org=organization_id,partner_scope=partner_scope)
-            if visitor is None or visitor.get('role') != 'STUDENT' or not placement.get('enabled')
+               AND (CAST(:org AS BIGINT) IS NULL OR c.organization_id=:org OR (CAST(:partner_scope AS boolean) AND (dorm_booking.operator_partner_can_book(:org,c.organization_id) OR (NOT CAST(:guest AS boolean) AND EXISTS(SELECT 1 FROM dorm_booking.university_transferred_inventory x WHERE x.recipient_id=:org AND x.comfort_category_id=c.id AND dorm_booking.bed_can_book(:org,x.bed_id))))))
+             ORDER BY c.name""", org=organization_id,partner_scope=partner_scope,guest=bool(visitor and visitor['role']=='GUEST'))
+            if visitor is None or visitor.get('role') != 'STUDENT' or not placement_enabled
             or c['organization_id'] in {b['organization_id'] for b in visible_buildings}],
         'buildings':[{'id':b['id'],'name':b['name'],'organization_id':b['organization_id'],
                       'district':b.get('district'),'latitude':b.get('latitude'),'longitude':b.get('longitude')}
@@ -2104,7 +2868,7 @@ def forecast(f: SearchFilters, request: Request, db: Session = Depends(db_sessio
         fail('Требуется вход в систему', 401)
     scoped_org = visitor['organization_id'] if visitor and visitor['role'] in ('ORG_ADMIN','STUDENT','GUEST') else (None if f.city else f.organization_id)
     scoped_city = None if visitor and visitor['role'] in ('ORG_ADMIN','STUDENT','GUEST') else f.city
-    args = dict(partner_scope=visitor['role'] in ('STUDENT','GUEST'),org=scoped_org,city=scoped_city,district=f.district,category=f.category_id,
+    args = dict(partner_scope=visitor['role'] in ('STUDENT','GUEST'),guest=visitor['role']=='GUEST',org=scoped_org,city=scoped_city,district=f.district,category=f.category_id,
                 building=f.building_id,capacity=f.capacity,min_price=f.min_price,max_price=f.max_price)
     data = rows(db, """SELECT bp.check_out_date AS release_date, c.id AS category_id,c.name AS category,
       count(DISTINCT bp.bed_id)::INTEGER AS places FROM dorm_booking.bed_periods bp
@@ -2116,7 +2880,7 @@ def forecast(f: SearchFilters, request: Request, db: Session = Depends(db_sessio
       WHERE bp.status='ACTIVE' AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date AND bp.check_out_date>CURRENT_DATE
         AND bp.check_out_date<=(now() AT TIME ZONE 'Europe/Moscow')::date+INTERVAL '7 days' AND b.status='ACTIVE'
         AND org.status='ACTIVE' AND org.platform_blocked_at IS NULL
-        AND (CAST(:org AS BIGINT) IS NULL OR bu.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,bu.organization_id)))
+        AND (CAST(:org AS BIGINT) IS NULL OR (NOT CAST(:partner_scope AS boolean) AND bu.organization_id=:org) OR (CAST(:partner_scope AS boolean) AND dorm_booking.bed_can_book(:org,b.id,:guest)))
         AND (CAST(:city AS TEXT) IS NULL OR org.city=:city)
         AND (CAST(:district AS TEXT) IS NULL OR bu.district=:district)
         AND (CAST(:building AS BIGINT) IS NULL OR bu.id=:building)
@@ -2137,7 +2901,7 @@ def forecast(f: SearchFilters, request: Request, db: Session = Depends(db_sessio
       WHERE sp.status='ACTIVE' AND sp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date AND sp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
         AND sp.check_out_date<=(now() AT TIME ZONE 'Europe/Moscow')::date+INTERVAL '7 days' AND q.status='ACTIVE'
         AND org.status='ACTIVE' AND org.platform_blocked_at IS NULL
-        AND (CAST(:org AS BIGINT) IS NULL OR q.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.partner_can_book(:org,q.organization_id)))
+        AND (CAST(:org AS BIGINT) IS NULL OR q.organization_id=:org OR (CAST(:partner_scope AS boolean) AND dorm_booking.operator_partner_can_book(:org,q.organization_id)))
         AND (CAST(:city AS TEXT) IS NULL OR org.city=:city)
         AND (CAST(:district AS TEXT) IS NULL OR bu.district=:district)
         AND (CAST(:building AS BIGINT) IS NULL OR bu.id=:building)
@@ -2165,7 +2929,7 @@ def require_guest_building(request: Request, db: Session, building_id: int):
     if not visitor or visitor['role']=='PLATFORM_ADMIN': return
     allowed=scalar(db,"""SELECT 1 FROM dorm_booking.buildings b JOIN dorm_booking.organizations o ON o.id=b.organization_id
        WHERE b.id=:id AND ((CAST(:admin AS boolean) AND b.organization_id=:org) OR
-       (NOT CAST(:admin AS boolean) AND dorm_booking.partner_can_book(:org,b.organization_id)
+       (NOT CAST(:admin AS boolean) AND dorm_booking.building_can_book(:org,b.id,:guest)
         AND b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
         AND (NOT CAST(:guest AS boolean) OR b.allow_guests)))""",id=building_id,org=visitor['organization_id'],admin=visitor['role']=='ORG_ADMIN',guest=visitor['role']=='GUEST')
     if not allowed: fail('Объект недоступен вашей организации',403)
@@ -2181,15 +2945,33 @@ def require_guest_offer(db: Session, user: dict, mode: str, offer_id: int):
     else: fail('Неверный тип размещения')
     allowed=scalar(db,"""SELECT 1 FROM dorm_booking.buildings b JOIN dorm_booking.organizations o ON o.id=b.organization_id
       WHERE b.id=:id AND b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
-        AND dorm_booking.partner_can_book(:org,b.organization_id)
+        AND dorm_booking.building_can_book(:org,b.id,:guest)
         AND (NOT CAST(:guest AS boolean) OR b.allow_guests)""",id=building_id,org=user['organization_id'],guest=user['role']=='GUEST')
     if not allowed: fail('Предложение недоступно вашей организации',403)
+    if mode=='EXACT_BED':
+        if not scalar(db,'SELECT dorm_booking.bed_can_book(:org,:bed,:guest)',org=user['organization_id'],bed=offer_id,guest=user['role']=='GUEST'):
+            fail('Койко-место недоступно вашей организации',403)
+    elif not scalar(db,'SELECT dorm_booking.operator_partner_can_book(:org,organization_id) FROM dorm_booking.quota_pools WHERE id=:id',org=user['organization_id'],id=offer_id):
+        fail('Пул недоступен вашей организации',403)
     return int(building_id)
+
+
+def require_transferred_structure(db, visitor, kind, object_id, building_id):
+    if not visitor or visitor.get('role') not in ('STUDENT','GUEST'):
+        return
+    host=scalar(db,"SELECT organization_id FROM dorm_booking.buildings WHERE id=:id",id=building_id)
+    if not host or host==visitor['organization_id']:
+        return
+    if scalar(db,"SELECT dorm_booking.operator_partner_can_book(:org,:host)",org=visitor['organization_id'],host=host):
+        return
+    column={'floor':'floor_id','room':'room_id'}[kind]
+    if not scalar(db,f"SELECT EXISTS(SELECT 1 FROM dorm_booking.university_transferred_inventory x WHERE x.{column}=:id AND x.recipient_id=:org AND dorm_booking.bed_can_book(:org,x.bed_id,:guest))",id=object_id,org=visitor['organization_id'],guest=visitor['role']=='GUEST'):
+        fail('Объект не входит в переданный фонд',403)
 
 
 @app.get('/api/buildings/{building_id}')
 def building_detail(building_id:int, request: Request, db: Session=Depends(db_session)):
-    current_user(request, db)
+    visitor=current_user(request, db)
     require_guest_building(request, db, building_id)
     b=row(db,"""SELECT b.*,o.city AS city,o.organization_type FROM dorm_booking.buildings b
         JOIN dorm_booking.organizations o ON o.id=b.organization_id
@@ -2206,10 +2988,19 @@ def building_detail(building_id:int, request: Request, db: Session=Depends(db_se
           AND f.status='ACTIVE' AND (bl.id IS NULL OR bl.status='ACTIVE')
           AND NOT EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds qb WHERE qb.bed_id=bed.id))''',
         building=building_id))
-    fs=rows(db,"""SELECT f.id,f.floor_number,f.name,f.gender_policy,f.status,
+    fs=rows(db,"""SELECT f.id,f.floor_number,f.name,f.gender_policy,f.gender_policy_declared,f.status,
       (SELECT count(*) FROM dorm_booking.rooms r WHERE r.floor_id=f.id)::INTEGER AS rooms_count,
       (SELECT count(*) FROM dorm_booking.available_now_beds a WHERE a.floor_id=f.id)::INTEGER AS exact_free
       FROM dorm_booking.floors f WHERE f.building_id=:id ORDER BY floor_number""",id=building_id)
+    if visitor and visitor.get('role')=='STUDENT' and b.get('organization_type')=='UNIVERSITY' and b['organization_id']!=visitor['organization_id']:
+        scoped=rows(db,"""SELECT x.floor_id,count(DISTINCT x.room_id)::integer AS rooms_count,
+          count(DISTINCT a.bed_id)::integer AS exact_free FROM dorm_booking.university_transferred_inventory x
+          LEFT JOIN dorm_booking.available_now_beds a ON a.bed_id=x.bed_id
+          WHERE x.building_id=:id AND x.recipient_id=:org AND dorm_booking.bed_can_book(:org,x.bed_id)
+          GROUP BY x.floor_id""",id=building_id,org=visitor['organization_id'])
+        by_floor={x['floor_id']:x for x in scoped}
+        fs=[dict(f,rooms_count=by_floor[f['id']]['rooms_count'],exact_free=by_floor[f['id']]['exact_free']) for f in fs if f['id'] in by_floor]
+        has_exact=bool(fs)
     media=rows(db,"""SELECT relative_path,original_filename FROM dorm_booking.media_files
             WHERE building_id=:id ORDER BY is_primary DESC,sort_order,id""",id=building_id)
     for image in media:
@@ -2219,6 +3010,15 @@ def building_detail(building_id:int, request: Request, db: Session=Depends(db_se
        JOIN dorm_booking.amenity_definitions a ON a.id=av.amenity_id
        WHERE av.building_id=:id AND av.is_present AND a.is_active ORDER BY a.name""", id=building_id)
     return {'has_exact_inventory':has_exact,'building':b,'floors':fs,'photos':media,'amenities':amenities}
+
+
+@app.get('/api/buildings/{building_id}/summary')
+def building_floor_summary(building_id:int, request:Request, db:Session=Depends(db_session)):
+    current_user(request, db)
+    require_guest_building(request, db, building_id)
+    building=row(db,"SELECT id,organization_id,name,address FROM dorm_booking.buildings WHERE id=:id",id=building_id)
+    if not building: fail('Общежитие не найдено',404)
+    return {'building':building}
 
 
 @app.get('/api/buildings/{building_id}/floor-availability')
@@ -2232,19 +3032,22 @@ def floor_availability(building_id: int, request: Request, db: Session = Depends
         fail('Общежитие не найдено', 404)
     visitor = context_user(request, db)
     start, finish, profile_ok = personal_view_period(db, visitor, check_in, check_out,
-        host_org_id=partner_host_id(db, visitor, building_id))
+        host_org_id=partner_host_id(db, visitor, building_id), building_id=building_id)
+    booking_profile = (visitor.get('_placement_card') or visitor) if visitor else {}
     gender = visitor.get('gender') if visitor and visitor['role'] in ('STUDENT','GUEST') else None
-    category = ('GUEST' if visitor['role']=='GUEST' else visitor.get('education_basis')) if gender else None
-    citizenship = visitor.get('citizenship_category') if gender else None
+    category = ('GUEST' if visitor['role']=='GUEST' else booking_profile.get('education_basis')) if gender else None
+    citizenship = booking_profile.get('citizenship_category') if gender else None
     args = dict(id=building_id, start=start, finish=finish, profile_ok=profile_ok,
-                gender=gender, org=visitor['organization_id'] if gender else None,
+                gender=gender, org=visitor['organization_id'] if visitor and visitor['role'] in ('STUDENT','GUEST') else None,
                 guest=bool(visitor and visitor['role']=='GUEST'),
                 category=category, citizenship=citizenship)
     data = rows(db, """WITH room_stats AS (
         SELECT r.floor_id,r.comfort_category_id,
                count(*)::integer AS rooms_count,
-               COALESCE(sum(r.capacity),0)::integer AS capacity
-        FROM dorm_booking.rooms r WHERE r.status='ACTIVE'
+               COALESCE(sum(CASE WHEN CAST(:org AS bigint) IS NOT NULL AND r.organization_id<>:org AND NOT dorm_booking.operator_partner_can_book(:org,r.organization_id) THEN
+          (SELECT count(*) FROM dorm_booking.beds vb WHERE vb.room_id=r.id AND dorm_booking.bed_can_book(:org,vb.id,:guest)) ELSE r.capacity END),0)::integer AS capacity
+        FROM dorm_booking.rooms r WHERE r.building_id=:id AND r.status='ACTIVE'
+        AND (CAST(:org AS bigint) IS NULL OR dorm_booking.operator_partner_can_book(:org,r.organization_id) OR EXISTS(SELECT 1 FROM dorm_booking.beds visible WHERE visible.room_id=r.id AND dorm_booking.bed_can_book(:org,visible.id,:guest)))
         GROUP BY r.floor_id,r.comfort_category_id
     ), free_stats AS (
         SELECT r.floor_id,r.comfort_category_id,count(b.id)::integer AS exact_free
@@ -2255,15 +3058,10 @@ def floor_availability(building_id: int, request: Request, db: Session = Depends
         JOIN dorm_booking.buildings bu ON bu.id=r.building_id AND bu.status='ACTIVE'
         JOIN dorm_booking.organizations o ON o.id=bu.organization_id
         JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id AND c.is_active
-        WHERE b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
+        WHERE r.building_id=:id AND b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
           AND (bl.id IS NULL OR bl.status='ACTIVE') AND CAST(:profile_ok AS boolean)
-          AND (CAST(:gender AS varchar) IS NULL OR (
-   COALESCE(b.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(r.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(f.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(bl.gender_policy,'ANY') IN ('ANY',:gender)
-   AND COALESCE(bu.gender_policy,'ANY') IN ('ANY',:gender)))
-          AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.partner_can_book(:org,b.organization_id))
+          AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(b.id,:gender))
+          AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:org,b.id,:guest))
           AND (CAST(:guest AS boolean)=FALSE OR bu.allow_guests)
           AND EXISTS (SELECT 1 FROM dorm_booking.bed_tariff_links assigned JOIN dorm_booking.tariffs t ON t.id=assigned.tariff_id WHERE assigned.bed_id=b.id AND assigned.organization_id=b.organization_id
             AND t.building_id=bu.id AND t.comfort_category_id=r.comfort_category_id AND t.room_capacity=r.capacity
@@ -2295,6 +3093,7 @@ def floor_availability(building_id: int, request: Request, db: Session = Depends
     LEFT JOIN free_stats fs ON fs.floor_id=f.id AND fs.comfort_category_id IS NOT DISTINCT FROM rs.comfort_category_id
     LEFT JOIN dorm_booking.comfort_categories c ON c.id=rs.comfort_category_id
     WHERE f.building_id=:id AND f.status='ACTIVE'
+    AND (CAST(:org AS bigint) IS NULL OR dorm_booking.operator_partner_can_book(:org,f.organization_id) OR EXISTS(SELECT 1 FROM dorm_booking.rooms visible_r JOIN dorm_booking.beds visible ON visible.room_id=visible_r.id WHERE visible_r.floor_id=f.id AND dorm_booking.bed_can_book(:org,visible.id,:guest)))
     ORDER BY f.floor_number,c.name NULLS LAST""", **args)
     floors = {}
     for item in data:
@@ -2322,13 +3121,48 @@ def floor_plan(floor_id: int, request: Request, db: Session = Depends(db_session
     if not floor:
         fail('Этаж не найден',404)
     visitor = context_user(request, db)
+    require_transferred_structure(db,visitor,'floor',floor_id,floor['building_id'])
     start, finish, profile_ok = personal_view_period(db, visitor, check_in, check_out,
-        host_org_id=partner_host_id(db, visitor, floor['building_id']))
+        host_org_id=partner_host_id(db, visitor, floor['building_id']), building_id=floor['building_id'])
+    booking_profile = (visitor.get('_placement_card') or visitor) if visitor else {}
     gender = visitor.get('gender') if visitor and visitor['role'] in ('STUDENT','GUEST') else None
-    category = ('GUEST' if visitor['role']=='GUEST' else visitor.get('education_basis')) if gender else None
-    citizenship = visitor.get('citizenship_category') if gender else None
+    category = ('GUEST' if visitor['role']=='GUEST' else booking_profile.get('education_basis')) if gender else None
+    citizenship = booking_profile.get('citizenship_category') if gender else None
     rs=rows(db,"""SELECT r.id,r.room_number,r.capacity,r.gender_policy,r.block_id,
          bl.name AS block_name,c.name AS category_name,c.id AS category_id,
+         (SELECT MIN(room_tariff.amount)::numeric
+          FROM dorm_booking.beds price_b
+          JOIN LATERAL (
+            SELECT t0.amount
+            FROM dorm_booking.bed_tariff_links price_link
+            JOIN dorm_booking.tariffs t0 ON t0.id=price_link.tariff_id
+            WHERE price_link.bed_id=price_b.id AND price_link.organization_id=price_b.organization_id
+              AND t0.organization_id=price_b.organization_id AND t0.building_id=r.building_id
+              AND t0.comfort_category_id=r.comfort_category_id AND t0.room_capacity=r.capacity
+              AND t0.status='ACTIVE' AND t0.billing_unit='MONTH'
+              AND (CAST(:category AS varchar) IS NULL OR
+                   (t0.occupant_category IN (:category,'ANY') AND
+                    (CAST(:category AS varchar) <> 'GUEST' OR t0.occupant_category='GUEST')))
+              AND (CAST(:citizenship AS varchar) IS NULL OR t0.citizenship_category IN (:citizenship,'ANY'))
+              AND (t0.season_id IS NULL OR EXISTS (
+                SELECT 1 FROM dorm_booking.tariff_seasons ts
+                JOIN dorm_booking.tariff_season_months sm ON sm.season_id=ts.id
+                WHERE ts.id=t0.season_id AND ts.is_active
+                  AND sm.month_number=EXTRACT(MONTH FROM CAST(:start AS date))))
+            ORDER BY CASE WHEN t0.occupant_category=:category THEN 0 ELSE 1 END,
+              CASE WHEN t0.citizenship_category=:citizenship THEN 0 ELSE 1 END,
+              CASE WHEN t0.season_id IS NOT NULL THEN 0 ELSE 1 END,t0.amount,t0.id
+            LIMIT 1
+          ) room_tariff ON TRUE
+          WHERE price_b.room_id=r.id AND price_b.status='ACTIVE'
+            AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(price_b.id,:gender))
+            AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:org,price_b.id,:guest))
+            AND (CAST(:category AS varchar) IS NULL OR EXISTS (
+              SELECT 1 FROM dorm_booking.booking_fee_policies fp
+              WHERE fp.organization_id=price_b.organization_id AND
+                ((fp.occupant_category=:category AND fp.citizenship_category=:citizenship)
+                 OR (fp.occupant_category='ANY' AND fp.citizenship_category='ANY'))))
+         ) AS monthly_amount,
          (SELECT count(*) FROM dorm_booking.beds bed
           JOIN dorm_booking.buildings bu ON bu.id=r.building_id AND bu.status='ACTIVE'
           JOIN dorm_booking.organizations o ON o.id=bu.organization_id
@@ -2337,7 +3171,7 @@ def floor_plan(floor_id: int, request: Request, db: Session = Depends(db_session
           AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
           AND CAST(:profile_ok AS boolean)
           AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(bed.id,:gender))
-          AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.partner_can_book(:org,bed.organization_id))
+          AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:org,bed.id,:guest))
           AND (CAST(:guest AS boolean)=FALSE OR bu.allow_guests)
           AND EXISTS(SELECT 1 FROM dorm_booking.bed_tariff_links assigned
               JOIN dorm_booking.tariffs t ON t.id=assigned.tariff_id
@@ -2363,14 +3197,15 @@ def floor_plan(floor_id: int, request: Request, db: Session = Depends(db_session
               AND daterange(bp.check_in_date,bp.check_out_date,'[)')
                   && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
           )::INTEGER AS free,
-         (SELECT count(*) FROM dorm_booking.beds b WHERE b.room_id=r.id)::INTEGER AS physical
+         (SELECT count(*) FROM dorm_booking.beds b WHERE b.room_id=r.id AND (CAST(:org AS bigint) IS NULL OR dorm_booking.bed_can_book(:org,b.id,:guest)))::INTEGER AS physical
          FROM dorm_booking.rooms r
          JOIN dorm_booking.floors f ON f.id=r.floor_id AND f.status='ACTIVE'
          LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
          LEFT JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id
          WHERE r.floor_id=:id AND r.status='ACTIVE'
+         AND (CAST(:org AS bigint) IS NULL OR dorm_booking.operator_partner_can_book(:org,r.organization_id) OR EXISTS (SELECT 1 FROM dorm_booking.beds visible WHERE visible.room_id=r.id AND dorm_booking.bed_can_book(:org,visible.id,:guest)))
          ORDER BY r.room_number""",id=floor_id,start=start,finish=finish,
-         gender=gender,org=visitor['organization_id'] if gender else None,
+         gender=gender,org=visitor['organization_id'] if visitor and visitor['role'] in ('STUDENT','GUEST') else None,
          guest=bool(visitor and visitor['role']=='GUEST'),category=category,
          citizenship=citizenship,profile_ok=profile_ok)
     return {'floor':floor,'rooms':rs,'check_in':start,'check_out':finish}
@@ -2383,19 +3218,24 @@ def room_plan(room_id: int, request: Request, db: Session = Depends(db_session),
     require_guest_building(request, db, scalar(db,
        'SELECT building_id FROM dorm_booking.rooms WHERE id=:id',id=room_id))
     room = row(db,"""SELECT r.*,c.name AS category_name,f.floor_number,
-        bu.name AS building_name,bu.district,bu.address FROM dorm_booking.rooms r
+        bu.name AS building_name,bu.district,bu.address,
+        EXISTS (SELECT 1 FROM dorm_booking.organizations o JOIN dorm_booking.partner_applications pa ON pa.host_organization_id=o.id
+          WHERE o.id=r.organization_id AND o.organization_type='APARTMENT_OPERATOR' AND pa.organization_type='HOSTEL' AND pa.status='APPROVED' AND pa.host_removed_at IS NULL) AS is_hostel
+        FROM dorm_booking.rooms r
         JOIN dorm_booking.floors f ON f.id=r.floor_id
         JOIN dorm_booking.buildings bu ON bu.id=r.building_id
         LEFT JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id WHERE r.id=:id""",id=room_id)
     if not room:
         fail('Комната не найдена',404)
     visitor = context_user(request, db)
+    require_transferred_structure(db,visitor,'room',room_id,room['building_id'])
     start, finish, profile_ok = personal_view_period(db, visitor, check_in, check_out,
-        host_org_id=partner_host_id(db, visitor, room['building_id']))
+        host_org_id=partner_host_id(db, visitor, room['building_id']), building_id=room['building_id'])
+    booking_profile = (visitor.get('_placement_card') or visitor) if visitor else {}
     gender = visitor.get('gender') if visitor and visitor['role'] in ('STUDENT','GUEST') else None
-    category = ('GUEST' if visitor['role']=='GUEST' else visitor.get('education_basis')) if gender else None
-    citizenship = visitor.get('citizenship_category') if gender else None
-    beds=rows(db,"""SELECT b.id,b.bed_number,b.status,b.gender_policy,
+    category = ('GUEST' if visitor['role']=='GUEST' else booking_profile.get('education_basis')) if gender else None
+    citizenship = booking_profile.get('citizenship_category') if gender else None
+    beds=rows(db,"""SELECT b.id,b.bed_number,b.status,b.gender_policy,b.gender_policy_declared,
          COALESCE((SELECT json_agg(json_build_object('relative_path',m.relative_path,
                   'original_filename',m.original_filename) ORDER BY m.is_primary DESC,m.sort_order,m.id)
             FROM dorm_booking.media_files m WHERE m.organization_id=b.organization_id
@@ -2418,7 +3258,7 @@ def room_plan(room_id: int, request: Request, db: Session = Depends(db_session),
                AND (abl.id IS NULL OR abl.status='ACTIVE')
                AND (CAST(:guest AS boolean)=FALSE OR bu.allow_guests))
            AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(b.id,:gender))
-           AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.partner_can_book(:org,b.organization_id))
+           AND (CAST(:org AS BIGINT) IS NULL OR dorm_booking.bed_can_book(:org,b.id,:guest))
            AND EXISTS(SELECT 1 FROM dorm_booking.bed_tariff_links assigned
               JOIN dorm_booking.tariffs t ON t.id=assigned.tariff_id
               WHERE assigned.bed_id=b.id AND assigned.organization_id=b.organization_id AND t.organization_id=b.organization_id
@@ -2435,9 +3275,9 @@ def room_plan(room_id: int, request: Request, db: Session = Depends(db_session),
               SELECT 1 FROM dorm_booking.booking_fee_policies fp WHERE fp.organization_id=b.organization_id
                 AND ((fp.occupant_category=:category AND fp.citizenship_category=:citizenship)
                  OR (fp.occupant_category='ANY' AND fp.citizenship_category='ANY'))))) AS eligible
-         FROM dorm_booking.beds b WHERE b.room_id=:id ORDER BY b.bed_number""",id=room_id,
+         FROM dorm_booking.beds b WHERE b.room_id=:id AND (CAST(:org AS bigint) IS NULL OR dorm_booking.bed_can_book(:org,b.id,:guest)) ORDER BY b.bed_number""",id=room_id,
          start=start,finish=finish,gender=gender,
-         org=visitor['organization_id'] if gender else None,
+         org=visitor['organization_id'] if visitor and visitor['role'] in ('STUDENT','GUEST') else None,
          guest=bool(visitor and visitor['role']=='GUEST'),building=room['building_id'],
          comfort=room['comfort_category_id'],capacity=room['capacity'],
          category=category,citizenship=citizenship,profile_ok=profile_ok)
@@ -2456,6 +3296,7 @@ def room_plan(room_id: int, request: Request, db: Session = Depends(db_session),
     amenities=rows(db,"""SELECT a.id,a.name,a.code,av.quantity,a.unit FROM dorm_booking.amenity_values av
         JOIN dorm_booking.amenity_definitions a ON a.id=av.amenity_id
         WHERE av.room_id=:id AND av.is_present AND a.is_active ORDER BY a.name""",id=room_id)
+    room['effective_gender_policy']=scalar(db,'SELECT dorm_booking.effective_room_gender_policy(:id)',id=room_id)
     return {'room':room,'beds':beds,'photos':photos,'category_photos':category_photos,'amenities':amenities,
             'check_in':start,'check_out':finish}
 
@@ -2498,65 +3339,120 @@ def booking_period_for_person(
     check_in: date,
     guest_check_out: Optional[date],
     *, host_org_id: Optional[int] = None,
+    building_id: Optional[int] = None,
 ) -> tuple[date, str]:
-    """The student chooses ARRIVAL only; checkout is internal, not editable.
+    """Resolve the longest valid stay across the student's active ticket profiles.
 
-    The period is still mandatory for occupancy exclusion and tariff calculation.
-    Budget: day after actual study end; paid: policy's maximum month count.
-    Guests continue to explicitly specify checkout.
+    The ticket is selected by the server from profiles that can access the target
+    building; students never choose a ticket. Guests continue to specify checkout.
     """
-    booking_rules = None
-    placement = None
     if user['role'] == 'GUEST':
         if guest_check_out is None:
             fail('Укажите дату выезда гостя')
         finish, selection = guest_check_out, 'FIXED_DATES'
         validate_guest_booking_period(db, user, check_in, finish)
     elif user['role'] == 'STUDENT':
-        if user.get('education_basis') == 'BUDGET':
-            study_end = _as_date(user.get('study_end_date'))
-            # A fixed home-university allocation is an authoritative finite stay,
-            # not a request to live through the entire study programme.
-            if not host_org_id:
-                placement = student_settlement_policy(db, user)
-            if not study_end:
-                fixed_assignment = (placement and placement.get('enabled') and placement.get('categories')
-                    and placement.get('start_date') and placement.get('end_date') and not placement.get('until_study_end'))
-                if not fixed_assignment or budget_study_end_required(db, int(user['organization_id'])):
-                    fail('У студента не указана дата окончания обучения. Обратитесь к администратору.', 409)
-                finish, selection = placement['end_date'] + timedelta(days=1), 'FIXED_DATES'
+        if not isinstance(db, Session):
+            # Preserve direct helper/test-double behavior; authenticated API requests
+            # always use a SQLAlchemy Session and take the login-wide path below.
+            placement = None
+            rules = None
+            if user.get('education_basis') == 'BUDGET':
+                study_end = _as_date(user.get('study_end_date'))
+                if not host_org_id:
+                    placement = student_settlement_policy(db,user)
+                if not study_end:
+                    fixed_assignment = bool(placement and placement.get('enabled') and placement.get('categories')
+                        and placement.get('start_date') and placement.get('end_date') and not placement.get('until_study_end'))
+                    if not fixed_assignment or budget_study_end_required(db,int(user['organization_id'])):
+                        fail('У студента не указана дата окончания обучения. Обратитесь к администратору.',409)
+                    finish,selection=placement['end_date'],'FIXED_DATES'
+                else:
+                    finish,selection=study_end,'STUDY_END'
+            elif user.get('education_basis') == 'PAID':
+                rules=row(db,"SELECT paid_max_months FROM dorm_booking.booking_rules WHERE organization_id=:org",
+                          org=host_org_id or user['organization_id'])
+                if not rules: fail('Для организации не настроены правила бронирования',409)
+                finish=add_calendar_months(check_in,int(rules['paid_max_months']));selection='FIXED_DATES'
             else:
-                finish, selection = study_end + timedelta(days=1), 'STUDY_END'
-        elif user.get('education_basis') == 'PAID':
-            booking_rules = row(db, "SELECT paid_max_months,require_student_dormitory_assignment FROM dorm_booking.booking_rules WHERE organization_id=:org", org=host_org_id or user['organization_id'])
-            if not booking_rules:
-                fail('Для организации не настроены правила бронирования', 409)
-            finish = add_calendar_months(check_in, int(booking_rules['paid_max_months']))
-            selection = 'FIXED_DATES'
+                fail('Не указана основа обучения студента',409)
+            if not host_org_id:
+                placement=placement if placement is not None else student_settlement_policy(db,user,rules=rules)
+                if placement.get('enabled'):
+                    if not placement.get('categories') or not placement.get('start_date') or not placement.get('end_date'):
+                        fail('Доступные общежития и период поселения для студента ещё не назначены. Обратитесь к администратору организации.',409)
+                    if check_in < placement['start_date']:
+                        fail('Дата заезда раньше назначенной даты начала поселения.',409)
+                    previous_finish=finish;finish=min(finish,placement['end_date'])
+                    if placement.get('until_study_end') and finish==placement['end_date']: selection='STUDY_END'
+                    elif finish<previous_finish: selection='FIXED_DATES'
         else:
-            fail('Не указана основа обучения студента', 409)
+            candidates = student_login_booking_candidates(
+                db, user, check_in, host_org_id=host_org_id, building_id=building_id)
+            if not candidates:
+                fail('Ни один из активных студенческих билетов не даёт права на бронирование этого общежития на выбранный период.', 409)
+            chosen = max(candidates, key=lambda item: (item['finish'], -int(item['card'].get('id') or 0)))
+            finish, selection = chosen['finish'], chosen['selection']
     else:
         fail('Оформление бронирования недоступно для этой роли', 403)
-
-    if user['role'] == 'STUDENT' and not host_org_id:
-        placement = placement if placement is not None else student_settlement_policy(db, user, rules=booking_rules)
-        if placement.get('enabled'):
-            if not placement.get('categories') or not placement.get('start_date') or not placement.get('end_date'):
-                fail('Доступные общежития и период поселения для студента ещё не назначены. Обратитесь к администратору организации.', 409)
-            if check_in < placement['start_date']:
-                fail('Дата заезда раньше назначенной даты начала поселения.', 409)
-            # The assigned settlement window is authoritative. It can shorten
-            # the generic paid-stay limit or the student's study-end period.
-            previous_finish = finish
-            finish = min(finish, placement['end_date'] + timedelta(days=1))
-            if placement.get('until_study_end') and finish == placement['end_date'] + timedelta(days=1):
-                selection = 'STUDY_END'
-            elif finish < previous_finish:
-                selection = 'FIXED_DATES'
 
     if finish <= check_in:
         fail('Техническая дата завершения проживания должна быть позже даты прибытия', 409)
     return finish, selection
+
+
+ARRIVAL_TIMES = tuple(f'{m//60:02d}:{m%60:02d}' for m in range(9*60,18*60+1,30))
+
+
+def arrival_organization(db, building_id):
+    info=row(db,"""SELECT o.id, o.timezone FROM dorm_booking.buildings b
+        JOIN dorm_booking.organizations o ON o.id=b.organization_id WHERE b.id=:id""",id=building_id)
+    if not info: fail('Общежитие не найдено',404)
+    return info
+
+
+def arrival_slot_timestamp(day, value, zone):
+    if value not in ARRIVAL_TIMES:
+        fail('Выберите время прибытия с 09:00 до 18:00 с шагом 30 минут.',422)
+    return datetime.combine(day, datetime_time.fromisoformat(value), tzinfo=ZoneInfo(zone))
+
+
+def arrival_slots(db, org, day):
+    zone=ZoneInfo(org['timezone'])
+    start=datetime.combine(day,datetime_time.min,tzinfo=zone)
+    end=datetime.combine(day+timedelta(days=1),datetime_time.min,tzinfo=zone)
+    now=scalar(db,'SELECT clock_timestamp()')
+    taken={x['planned_arrival_at'] for x in rows(db,"""SELECT DISTINCT planned_arrival_at
+        FROM dorm_booking.bookings WHERE organization_id=:org AND status IN ('PENDING_ADMIN','CONFIRMED')
+        AND planned_arrival_at>=:start AND planned_arrival_at<:end""",org=org['id'],start=start,end=end)}
+    slots=[]
+    for value in ARRIVAL_TIMES:
+        stamp=arrival_slot_timestamp(day,value,org['timezone'])
+        state='PAST' if stamp<=now else 'TAKEN' if stamp in taken else 'AVAILABLE'
+        slots.append({'time':value,'status':state,'starts_at':stamp})
+    return {'timezone':org['timezone'],'server_now':now,'slots':slots}
+
+
+def reserve_arrival_slot(db, org, day, value):
+    stamp=arrival_slot_timestamp(day,value,org['timezone'])
+    # All reservations for one appointment use the same transaction-scoped lock.
+    # A group shares a slot; different applications cannot share it.
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:scope),hashtext(:slot))"),
+        {'scope':f'arrival:{org["id"]}','slot':stamp.isoformat()})
+    if stamp<=scalar(db,'SELECT clock_timestamp()'):
+        fail('Выбранное время прибытия уже прошло. Выберите другое время.',409)
+    if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings
+        WHERE organization_id=:org AND planned_arrival_at=:stamp AND status IN ('PENDING_ADMIN','CONFIRMED'))""",
+        org=org['id'],stamp=stamp):
+        fail('Это время прибытия уже занято. Выберите другое время.',409)
+    return stamp
+
+
+@app.get('/api/booking-arrival-slots')
+def booking_arrival_slots(mode:str,offer_id:int,check_in:date,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT','GUEST')
+    building_id=require_guest_offer(db,u,mode,offer_id)
+    return arrival_slots(db,arrival_organization(db,building_id),check_in)
 
 
 class BookingIn(BaseModel):
@@ -2567,10 +3463,17 @@ class BookingIn(BaseModel):
     check_out: Optional[date] = None  # Guests only; ignored for students
     until_study_end: bool = False  # Kept for compatibility with existing clients
     guest_access_id: Optional[int] = None
+    arrival_time: Optional[str] = None
 
 
 @app.post('/api/bookings')
 def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends(db_session),u:dict=Depends(current_user)):
+    if GPB.enabled:
+        fail('Для оформления заявки перейдите к оплате через Газпромбанк.',409)
+    return _create_booking(body,background_tasks,db,u)
+
+
+def _create_booking(body, background_tasks, db, u, *, commit=True, expected_minor=None, expected_host=None):
     roles(u,'STUDENT','GUEST')
     verify_catalog_student_card(u, getattr(body, 'student_card_id', None))
     require_student_booking_permission(db, u, lock=True)
@@ -2579,18 +3482,22 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
     if u['role'] == 'STUDENT' and scalar(db, """SELECT EXISTS(
         SELECT 1 FROM dorm_booking.bookings bk JOIN dorm_booking.users owner ON owner.id=bk.person_user_id
         WHERE owner.organization_id=:org AND lower(owner.login)=lower(:login) AND owner.role='STUDENT'
-          AND bk.status IN ('PENDING_ADMIN','CONFIRMED'))""",
+          AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)""",
         org=u['organization_id'], login=u['login']):
-        fail('У этого логина уже есть активное бронирование. Смена студенческого билета не создаёт новую возможность бронирования.', 409)
+        fail('У этого логина уже есть действующая бронь без заселения. Сначала отмените её или заселитесь.', 409)
     booking_building_id = require_guest_offer(db, u, body.mode, body.offer_id)
     host_org_id = partner_host_id(db, u, booking_building_id)
-    finish, selection = (booking_period_for_person(db, u, body.check_in, body.check_out, host_org_id=host_org_id)
-                         if host_org_id else booking_period_for_person(db, u, body.check_in, body.check_out))
+    booking_user_id = u['id']
+    if u['role'] == 'STUDENT':
+        booking_user, finish, selection, _tariff_id, _offer = student_offer_booking_context(
+            db, u, body.mode, body.offer_id, booking_building_id, body.check_in, host_org_id=host_org_id)
+        booking_user_id = booking_user['id']
+    else:
+        finish, selection = booking_period_for_person(db, u, body.check_in, body.check_out,
+                                                       host_org_id=host_org_id)
     guest_id = None
     if u['role'] == 'GUEST':
         guest_id = validate_guest_booking_period(db, u, body.check_in, finish, body.guest_access_id)
-    if u.get('role') == 'STUDENT':
-        enforce_student_settlement_eligibility(db, u, booking_building_id, body.check_in, finish)
     if body.mode == 'EXACT_BED' and not scalar(db,
             'SELECT dorm_booking.bed_allowed_for_gender(:bed,:gender)',
             bed=body.offer_id, gender=u.get('gender')):
@@ -2604,6 +3511,9 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
         id=body.offer_id)
     if not booking_org_id:
         fail('Объект бронирования не найден',404)
+    if expected_host is not None and booking_org_id!=expected_host:
+        fail('Организация предоставления места изменилась. Требуется новая оплата.',409)
+    planned_arrival=reserve_arrival_slot(db,arrival_organization(db,booking_building_id),body.check_in,body.arrival_time)
     previous_bed_status = None
     if bed_id:
         before = _onec_bed_registry_row(db, int(booking_org_id), bed_id)
@@ -2612,15 +3522,21 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
                         student_dormitory_assignment_required(db, int(u['organization_id'])))
     try:
         bid=scalar(db,f"SELECT dorm_booking.{func}(:offer,:user,:start,:finish,:selection,:guest)",
-                   offer=body.offer_id,user=u['id'],start=body.check_in,finish=finish,
+                   offer=body.offer_id,user=booking_user_id,start=body.check_in,finish=finish,
                    selection=selection,guest=guest_id)
+        if expected_minor is not None:
+            actual=scalar(db,'SELECT booking_amount FROM dorm_booking.bookings WHERE id=:id',id=bid)
+            if actual is None or minor_units(actual)!=expected_minor:
+                fail('Стоимость бронирования изменилась. Требуется новая оплата.',409)
+        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp WHERE id=:id'),{'stamp':planned_arrival,'id':bid})
         if auto_confirm:
             db.execute(text("""UPDATE dorm_booking.bookings
                 SET status='CONFIRMED',auto_confirmed=true,admin_confirmed_at=now(),admin_confirmed_by=NULL
                 WHERE id=:id AND status='PENDING_ADMIN'"""), {'id': bid})
         log(db,u,'BOOKING_CREATED','bookings',bid,
             'Бронирование подтверждено автоматически' if auto_confirm else f'Заявка {body.mode}',
-            {'check_in':str(body.check_in),'check_out':str(finish),'auto_confirmed':auto_confirm})
+            {'check_in':str(body.check_in),'check_out':str(finish),'auto_confirmed':auto_confirm,'planned_arrival_at':planned_arrival.isoformat()})
+        application_number=scalar(db,'SELECT application_number FROM dorm_booking.bookings WHERE id=:id',id=bid)
         after = _onec_bed_registry_row(db, int(booking_org_id), bed_id) if bed_id else None
         event = {
             'event_id': str(uuid.uuid4()), 'organization_id': int(booking_org_id),
@@ -2630,25 +3546,486 @@ def book(body: BookingIn, background_tasks: BackgroundTasks, db: Session=Depends
             'previous_occupancy_status': previous_bed_status or ('SLOT_FREE' if pool_id else None),
             'occupancy_status': (after.get('occupancy_status') if after else ('SLOT_RESERVED' if pool_id else None)),
             'check_in_date': body.check_in.isoformat(), 'check_out_date': finish.isoformat(),
-            'summary': (f'Пользователь создал заявку №{bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + f' · {body.check_in.isoformat()} — {finish.isoformat()}'),
+            'summary': (f'Пользователь создал заявку №{application_number or bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + f' · {body.check_in.isoformat()} {body.arrival_time} — {finish.isoformat()}'),
         }
         _store_onec_system_event(db, event)
-        db.commit()
-        _schedule_onec_system_event(background_tasks, event)
-        return {'id':bid,'status':'CONFIRMED' if auto_confirm else 'PENDING_ADMIN',
+        if commit:
+            db.commit()
+            _schedule_onec_system_event(background_tasks, event)
+        return {'id':bid,'application_number':application_number,'status':'CONFIRMED' if auto_confirm else 'PENDING_ADMIN',
                 'auto_confirmed':auto_confirm,
                 'message':'Бронирование подтверждено автоматически' if auto_confirm else 'Заявка отправлена администратору'}
+    except SQLAlchemyError as e:
+        if commit: db.rollback()
+        raise wrap_db_error(e)
+
+
+# Multi-place bookings use the existing exact-bed pricing and occupancy functions.
+class BundleParticipantIn(BaseModel):
+    login: str = Field(min_length=1, max_length=160)
+    student_ticket_number: Optional[str] = Field(default=None, max_length=160)  # legacy clients only
+    bed_id: int = Field(gt=0)
+
+
+class BookingBundleIn(BaseModel):
+    kind: Literal['GROUP', 'HOSTEL_MULTI']
+    offer_id: int = Field(gt=0)
+    check_in: date
+    participants: list[BundleParticipantIn] = Field(default_factory=list, max_length=49)
+    roommate_invitation_id: Optional[int] = Field(default=None, gt=0)
+    joint_invitation_ids: list[int] = Field(default_factory=list, max_length=49)
+    extra_bed_ids: list[int] = Field(default_factory=list, max_length=31)
+    whole_room: bool = False
+    arrival_time: Optional[str] = None
+
+
+def bundle_room(db, u, bed_id):
+    building_id = require_guest_offer(db, u, 'EXACT_BED', bed_id)
+    info = row(db, """SELECT b.room_id,r.room_number,r.building_id,b.organization_id AS host_org_id,
+        bu.name AS building_name, r.capacity,
+        (o.organization_type='APARTMENT_OPERATOR' AND EXISTS (SELECT 1 FROM dorm_booking.partner_applications pa
+           WHERE pa.host_organization_id=o.id AND pa.organization_type='HOSTEL' AND pa.status='APPROVED'
+             AND pa.host_removed_at IS NULL)) AS is_hostel
+      FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+      JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+      JOIN dorm_booking.organizations o ON o.id=b.organization_id
+      WHERE b.id=:bed AND b.status='ACTIVE'""", bed=bed_id)
+    if not info or info['building_id'] != building_id:
+        fail('Место недоступно',409)
+    return info
+
+
+@app.get('/api/booking-bundles/options/{bed_id}')
+def booking_bundle_options(bed_id:int, db:Session=Depends(db_session), u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    info=bundle_room(db,u,bed_id)
+    beds=rows(db,"""SELECT b.id,b.bed_number,b.status FROM dorm_booking.beds b
+        WHERE b.room_id=:room AND b.status<>'ARCHIVED' AND dorm_booking.bed_can_book(:org,b.id,false)
+        ORDER BY b.bed_number,b.id""",room=info['room_id'],org=u['organization_id'])
+    total=scalar(db,"SELECT count(*) FROM dorm_booking.beds WHERE room_id=:room AND status<>'ARCHIVED'",room=info['room_id'])
+    return {**info,'beds':beds,'whole_room_available':bool(len(beds)==total==info['capacity'] and all(b['status']=='ACTIVE' for b in beds))}
+
+
+def bundle_plan(body, u):
+    """Validate the request shape before accessing any other student's profile."""
+    if body.kind=='GROUP':
+        if not body.participants or body.extra_bed_ids or body.whole_room:
+            fail('Добавьте участников групповой заявки',422)
+        entries=[(u['login'],None,body.offer_id)]+[(p.login.strip(),p.student_ticket_number.strip() if p.student_ticket_number else None,p.bed_id) for p in body.participants]
+        if len({x[0].lower() for x in entries})!=len(entries) or any(not x[0] or x[1]=='' for x in entries):
+            fail('Участники должны иметь разные логины',422)
+    else:
+        if not body.extra_bed_ids or body.participants:
+            fail('Выберите дополнительные койко-места',422)
+        entries=[(u['login'],None,b) for b in [body.offer_id,*body.extra_bed_ids]]
+    if any(x[2]<=0 for x in entries) or len({x[2] for x in entries})!=len(entries):
+        fail('Выберите разные койко-места',422)
+    return entries
+
+
+def bundle_student(db, u, login, ticket):
+    if login.strip().lower() == u['login'].lower():
+        return dict(u)
+    person=row(db,"""SELECT * FROM dorm_booking.users WHERE organization_id=:org AND role='STUDENT'
+       AND lower(login)=lower(:login)
+       AND deleted_at IS NULL AND status='ACTIVE' ORDER BY id LIMIT 1""",
+       org=u['organization_id'],login=login)
+    # Accept a numeric student login shorthand only if no exact login exists.
+    # The canonical database login is used for duplicate checks and locks.
+    if not person and re.fullmatch(r'[0-9]+', login):
+        person=row(db,"""SELECT * FROM dorm_booking.users WHERE organization_id=:org AND role='STUDENT'
+           AND lower(login)=lower(:login) AND deleted_at IS NULL AND status='ACTIVE' ORDER BY id LIMIT 1""",
+           org=u['organization_id'],login='st'+login)
+    if not person:
+        fail('Данное место недоступно для указанного пользователя',409)
+    return person
+
+
+def bundle_check_active(db, person):
+    require_student_booking_permission(db,person,lock=True)
+    if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk JOIN dorm_booking.users p ON p.id=bk.person_user_id
+       WHERE p.organization_id=:org AND lower(p.login)=lower(:login) AND p.role='STUDENT'
+       AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)""",org=person['organization_id'],login=person['login']):
+        fail('Данное место недоступно для указанного пользователя',409)
+
+
+def bundle_bed_context(db, person, bed_id, room, check_in):
+    building=require_guest_offer(db,person,'EXACT_BED',bed_id)
+    if building!=room['building_id'] or not scalar(db,"SELECT 1 FROM dorm_booking.beds WHERE id=:bed AND room_id=:room AND status='ACTIVE'",bed=bed_id,room=room['room_id']):
+        fail('Место недоступно',409)
+    return student_offer_booking_context(db,person,'EXACT_BED',bed_id,building,check_in,
+        host_org_id=partner_host_id(db,person,building))
+
+
+def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
+    entries=bundle_plan(body,u)
+    consented={}
+    if body.kind=='GROUP':
+        peers=catalog_consent_peers(db,u,body.roommate_invitation_id,body.joint_invitation_ids,lock=True)
+        consented={p['login'].lower():p for p in peers}
+        if not consented or set(consented)!={x[0].lower() for x in entries[1:]}:
+            fail('Нет действующего согласия всех участников',403)
+    room=bundle_room(db,u,body.offer_id)
+    if body.kind=='HOSTEL_MULTI' and not room['is_hostel']:
+        fail('Несколько мест для одного студента доступны только в хостелах',403)
+    if len(entries)>int(room['capacity']):
+        fail('Количество мест превышает вместимость комнаты',422)
+    # Only the canonical logins returned by the authorized consent lookup are used.
+    resolved_people={}
+    if body.kind=='GROUP':
+        for idx,(login,ticket,bed) in enumerate(entries):
+            try:
+                person=dict(u) if idx==0 else consented.get(login.lower())
+                if not person: fail('Нет действующего согласия всех участников',403)
+            except HTTPException:
+                continue
+            if person.get('gender') not in ('MALE','FEMALE') or person.get('gender') != u.get('gender'):
+                fail('Совместное бронирование доступно только студентам одного пола',409)
+            resolved_people[idx]=person
+            entries[idx]=(person['login'],ticket,bed)
+        if len({x[0].lower() for x in entries})!=len(entries):
+            fail('Участники должны иметь разные логины',422)
+    # Match the ordinary single-booking advisory lock; acquire every login first in stable order.
+    for login in sorted({x[0].lower() for x in entries}):
+        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':str(u['organization_id']),'login':login})
+    planned_arrival=None if preview and not validate_arrival else reserve_arrival_slot(db,arrival_organization(db,room['building_id']),body.check_in,body.arrival_time)
+    # Lock exact physical beds in a stable order; existing exclusion constraints protect dates.
+    if body.whole_room:
+        physical=rows(db,"SELECT id FROM dorm_booking.beds WHERE room_id=:room AND status<>'ARCHIVED' ORDER BY id FOR UPDATE",room=room['room_id'])
+        if {b['id'] for b in physical}!={x[2] for x in entries} or len(physical)!=room['capacity']:
+            fail('Для бронирования всей комнаты необходимо выбрать все её места',409)
+    else:
+        rows(db,"SELECT id FROM dorm_booking.beds WHERE id=ANY(:ids) AND room_id=:room ORDER BY id FOR UPDATE",ids=[x[2] for x in entries],room=room['room_id'])
+    checks=[]
+    booking_fee_lines=[]
+    total_amount=0
+    root=db.begin_nested()
+    try:
+        gid=scalar(db,"""INSERT INTO dorm_booking.booking_bundles(kind,initiator_id,home_org_id,host_org_id,room_id,check_in,expected_count)
+          VALUES(:kind,:uid,:home,:host,:room,:start,:n) RETURNING id""",
+          kind=body.kind,uid=u['id'],home=u['organization_id'],host=room['host_org_id'],room=room['room_id'],start=body.check_in,n=len(entries))
+        multi_person=None
+        # All beds for one student must use the same compatible ticket and period.
+        multi_contexts={}
+        if body.kind=='HOSTEL_MULTI':
+            try:
+                multi_person=dict(u)
+                bundle_check_active(db,multi_person)
+                building=room['building_id']; host=partner_host_id(db,multi_person,building)
+                for candidate in student_login_booking_candidates(db,multi_person,body.check_in,host_org_id=host,building_id=building):
+                    card=candidate['card']; candidate_contexts={}
+                    for _,_,bed in entries:
+                        if require_guest_offer(db,multi_person,'EXACT_BED',bed)!=building: break
+                        offer=row(db,"""SELECT b.organization_id,r.building_id,r.comfort_category_id,r.capacity FROM dorm_booking.beds b
+                           JOIN dorm_booking.rooms r ON r.id=b.room_id WHERE b.id=:bed AND b.room_id=:room AND b.status='ACTIVE'""",bed=bed,room=room['room_id'])
+                        if not offer: break
+                        tariff=scalar(db,"""SELECT dorm_booking.assigned_tariff_id('EXACT_BED',:bed,:org,:building,:comfort,CAST(:capacity AS smallint),:occupant,:citizenship,:start)""",
+                            bed=bed,org=offer['organization_id'],building=building,comfort=offer['comfort_category_id'],capacity=offer['capacity'],occupant=card['education_basis'],citizenship=card['citizenship_category'],start=body.check_in)
+                        if not tariff: break
+                        candidate_contexts[bed]=(card,candidate['finish'],candidate['selection'])
+                    if len(candidate_contexts)==len(entries):
+                        multi_contexts=candidate_contexts;break
+            except HTTPException:
+                multi_contexts={}
+        for idx,(login,ticket,bed) in enumerate(entries):
+            reason = 'Не выполнены условия допуска к бронированию для указанного логина.'
+            try:
+                with db.begin_nested():
+                    if body.kind=='HOSTEL_MULTI':
+                        if bed not in multi_contexts: fail('Нет общего подходящего тарифа или периода проживания для всех выбранных мест.',409)
+                        card,finish,selection=multi_contexts[bed]
+                    else:
+                        person=resolved_people.get(idx)
+                        if not person: fail('Данное место недоступно для указанного пользователя',409)
+                        bundle_check_active(db,person)
+                        reason = 'Нет совместимого разрешения, тарифа или периода проживания для этого места.'
+                        card,finish,selection,_,_=bundle_bed_context(db,person,bed,room,body.check_in)
+                    if card.get('gender') != u.get('gender') or card.get('gender') not in ('MALE','FEMALE'):
+                        fail('Совместное бронирование доступно только студентам одного пола',409)
+                    reason = 'Место не прошло окончательную проверку доступности на выбранный период.'
+                    bid=scalar(db,"SELECT dorm_booking.submit_bundle_bed(:bed,:uid,:start,:finish,:selection,NULL,:bundle)",
+                        bed=bed,uid=card['id'],start=body.check_in,finish=finish,selection=selection,bundle=gid)
+                    if planned_arrival is not None:
+                        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp WHERE id=:id'),{'stamp':planned_arrival,'id':bid})
+                    amount=scalar(db,'SELECT booking_amount FROM dorm_booking.bookings WHERE id=:id',id=bid)
+                    total_amount+=amount or 0
+                    if body.kind=='GROUP':
+                        booking_fee_lines.append({'login':login,'bed_id':bed,'amount':amount or 0})
+                    checks.append({'index':idx,'bed_id':bed,'available':True,**({'booking_amount':amount,'check_out':finish} if body.kind=='HOSTEL_MULTI' or idx==0 else {})})
+            except (HTTPException,SQLAlchemyError) as exc:
+                # Expose only offer-level diagnostic messages; never disclose another student's profile or raw SQL.
+                diagnostic=getattr(getattr(exc,'orig',None),'diag',None)
+                detail=str(exc.detail if isinstance(exc,HTTPException) else (getattr(diagnostic,'message_primary',None) or getattr(exc,'orig',exc))).split('\n',1)[0]
+                if getattr(diagnostic,'constraint_name',None)=='ck_users_settlement_period':
+                    detail='Не обновлено ограничение периода поселения в БД (миграция v8.24).'
+                safe_reasons={'Место не опубликовано','Это койко-место уже забронировано на выбранные даты','Нет комиссии бронирования','Место недоступно','Койко-место недоступно вашей организации','Предложение недоступно вашей организации','Для этого койко-места не назначен подходящий активный тариф','Для выбранного варианта не найден подходящий тариф', 'Не совпадает срок до конца обучения', 'Не совпадает назначенный срок до окончания обучения', 'Период проживания не входит в назначенный период поселения', 'Место или структура размещения неактивны', 'Место недоступно вашей организации', 'Бронирование у партнёра временно недоступно', 'Нет общего подходящего тарифа или периода проживания для всех выбранных мест.', 'Не обновлено ограничение периода поселения в БД (миграция v8.24).', 'Данное место недоступно для указанного пользователя'}
+                if detail in safe_reasons: reason=detail
+                checks.append({'index':idx,'bed_id':bed,'available':False,
+                    **({'reason': reason if body.kind=='HOSTEL_MULTI' or idx==0 else 'Данное место недоступно для указанного пользователя'} if preview else {})})
+        ready=all(x['available'] for x in checks)
+        bundle_status=None
+        if ready:
+            try:
+                with db.begin_nested():
+                    # The accepted invitation was checked and locked before any participant lookup.
+                    # No second consent is requested for this new application.
+                    db.execute(text("UPDATE dorm_booking.bookings SET bundle_reply='ACCEPTED' WHERE bundle_id=:id AND bundle_reply='WAITING'"),{'id':gid})
+                    if not scalar(db,'SELECT dorm_booking.confirm_booking_bundle(:id)',id=gid): fail('Не удалось оформить заявку',409)
+                    bundle_status=scalar(db,'SELECT status FROM dorm_booking.booking_bundles WHERE id=:id',id=gid)
+            except (HTTPException,SQLAlchemyError):
+                ready=False
+                checks=[{'index':x['index'],'bed_id':x['bed_id'],'available':False} for x in checks]
+        # Expose only the price of each selected bed, not the participant's
+        # ticket, personal data or individual booking fee. Read snapshots from
+        # the same transaction that calculated the existing total.
+        tariff_lines=rows(db,"""SELECT bp.bed_id,b.bed_number,
+            bk.tariff_amount_snapshot AS amount,bk.tariff_unit_snapshot AS tariff_unit,
+            bk.booking_offset_amount
+            FROM dorm_booking.bookings bk
+            JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+            JOIN dorm_booking.beds b ON b.id=bp.bed_id
+            WHERE bk.bundle_id=:bundle ORDER BY bp.bed_id""",bundle=gid) if ready and preview else []
+        result={'ready':ready,'participants':checks,'booking_amount':total_amount if ready else None,'participant_count':len(entries),'status':bundle_status if ready else None,
+                'booking_organization_id':room['host_org_id'],'cancellation_hours':booking_cancel_hours(db,room['host_org_id'])}
+        if ready and preview:
+            result['tariff_lines']=[{k:v for k,v in line.items() if k!='booking_offset_amount'} for line in tariff_lines]
+            credit=row(db,"""SELECT max(booking_offset_percent) AS booking_offset_percent,
+                sum(booking_offset_amount) AS booking_offset_amount FROM dorm_booking.bookings WHERE bundle_id=:id""",id=gid) or {}
+            result.update(credit)
+            if body.kind=='GROUP':
+                result['booking_fee_lines']=booking_fee_lines
+                offset_by_bed={line['bed_id']:line.get('booking_offset_amount') for line in tariff_lines}
+                result['booking_offset_lines']=[{'login':line['login'],'bed_id':line['bed_id'],
+                    'amount':offset_by_bed[line['bed_id']]} for line in booking_fee_lines
+                    if offset_by_bed.get(line['bed_id']) is not None]
+        if preview or not ready:
+            root.rollback()
+            return result
+        root.commit()
+        log(db,u,'BOOKING_BUNDLE_CREATED','booking_bundles',gid,body.kind,{'count':len(entries)})
+        return {**result,'id':gid}
+    except Exception:
+        if root.is_active: root.rollback()
+        raise
+
+
+def bundle_event_snapshot(db, bundle_id):
+    if not ONEC_CONNECTOR_ORGANIZATION_ID and not ONEC_EVENT_RECEIVER_TOKEN:
+        return []
+    items=rows(db,"""SELECT bk.id,bk.application_number,bk.organization_id,bk.status,bp.bed_id,bp.check_in_date,bp.check_out_date,
+          to_char(bk.planned_arrival_at AT TIME ZONE o.timezone,'HH24:MI') AS planned_arrival_time
+        FROM dorm_booking.bookings bk JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+        JOIN dorm_booking.organizations o ON o.id=bk.organization_id
+        WHERE bk.bundle_id=:id ORDER BY bk.id""",id=bundle_id)
+    for item in items:
+        item['occupancy_status']=(_onec_bed_registry_row(db,item['organization_id'],item['bed_id']) or {}).get('occupancy_status')
+    return items
+
+
+def bundle_events(db,bundle_id,before,source_path,*,admin_cancel=False):
+    previous={item['id']:item for item in before}; events=[]
+    for item in bundle_event_snapshot(db,bundle_id):
+        old=previous.get(item['id'])
+        if old and old['status']==item['status']: continue
+        event_type=('BOOKING_CREATED' if old is None else 'BOOKING_CONFIRMED' if item['status']=='CONFIRMED' else
+                    'BOOKING_NO_SHOW' if item['status']=='NO_SHOW' else 'BOOKING_ADMIN_CANCELLED' if admin_cancel else 'BOOKING_CANCELLED')
+        event={'event_id':str(uuid.uuid4()),'organization_id':int(item['organization_id']),'source_method':'POST',
+               'source_path':source_path,'source_status_code':200,'event_type':event_type,'booking_id':int(item['id']),
+               'booking_mode':'EXACT_BED','bundle_id':int(bundle_id),'bed_id':int(item['bed_id']),'pool_id':None,
+               'previous_occupancy_status':old['occupancy_status'] if old else 'FREE','occupancy_status':item['occupancy_status'],
+               'check_in_date':str(item['check_in_date'])[:10],'check_out_date':str(item['check_out_date'])[:10],
+               'summary':f'Общая заявка №{item.get("application_number") or bundle_id}: место {item["bed_id"]} · {event_type}' + (f' · прибытие {item["planned_arrival_time"]}' if item.get('planned_arrival_time') else '')}
+        _store_onec_system_event(db,event);events.append(event)
+    return events
+
+
+@app.post('/api/booking-bundles/check')
+def check_booking_bundle(body:BookingBundleIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    result=bundle_reserve(db,body,u,preview=True)
+    db.rollback()
+    return result
+
+
+@app.post('/api/booking-bundles')
+def create_booking_bundle(body:BookingBundleIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    if GPB.enabled:
+        fail('Для оформления общей заявки перейдите к оплате через Газпромбанк.',409)
+    try:
+        result=bundle_reserve(db,body,u,preview=False)
+        if not result['ready']:
+            db.rollback()
+            return result
+        events=bundle_events(db,result['id'],[],'/api/booking-bundles')
+        db.commit()
+        for event in events: _schedule_onec_system_event(background_tasks,event)
+        return result
     except SQLAlchemyError as e:
         db.rollback()
         raise wrap_db_error(e)
 
 
+def expire_booking_bundles(db):
+    # Each closure shares the same transactional event outbox as ordinary booking actions.
+    events=[]
+    for g in rows(db,"SELECT id FROM dorm_booking.booking_bundles WHERE status='WAITING' AND expires_at<=clock_timestamp() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 200"):
+        before=bundle_event_snapshot(db,g['id'])
+        if scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'EXPIRED')",id=g['id']):
+            events.extend(bundle_events(db,g['id'],before,'/system/booking-bundles/expire'))
+    return events
+
+
+@app.get('/api/booking-bundles/mine')
+def my_booking_bundles(background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    events=expire_booking_bundles(db)
+    groups=rows(db,"""SELECT g.id,g.kind,g.status,g.expires_at,g.check_in,g.created_at,g.expected_count,clock_timestamp() AS server_now,
+       CASE WHEN NOT EXISTS(SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bundle_id=g.id AND bk.status='CONFIRMED' AND bk.actual_check_in_at IS NOT NULL) THEN (SELECT max(bk.admin_confirmed_at+bk.cancellation_hours_snapshot*interval '1 hour') FROM dorm_booking.bookings bk WHERE bk.bundle_id=g.id AND bk.status='CONFIRMED' AND bk.auto_confirmed) END AS self_cancel_until,
+       (SELECT sum(bk.booking_amount) FROM dorm_booking.bookings bk WHERE bk.bundle_id=g.id) AS total_booking_amount,
+       (SELECT sum(bk.booking_offset_amount) FROM dorm_booking.bookings bk WHERE bk.bundle_id=g.id) AS booking_offset_amount,
+       EXISTS(SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bundle_id=g.id AND bk.auto_confirmed) AS auto_confirmed,
+       bu.name AS building_name,r.room_number, (lower(i.login)=lower(:login)) AS is_initiator,
+       i.login AS initiator_login, EXISTS(SELECT 1 FROM dorm_booking.bookings bk JOIN dorm_booking.users p ON p.id=bk.person_user_id
+          WHERE bk.bundle_id=g.id AND lower(p.login)=lower(:login) AND bk.bundle_reply='WAITING') AS needs_reply
+       FROM dorm_booking.booking_bundles g JOIN dorm_booking.users i ON i.id=g.initiator_id
+       JOIN dorm_booking.rooms r ON r.id=g.room_id JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+       WHERE g.home_org_id=:org AND (lower(i.login)=lower(:login) OR EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+       JOIN dorm_booking.users p ON p.id=bk.person_user_id WHERE bk.bundle_id=g.id AND p.organization_id=:org AND lower(p.login)=lower(:login)))
+       ORDER BY g.created_at DESC""",org=u['organization_id'],login=u['login'])
+    participants_by_group = {}
+    if groups:
+        participants = rows(db,"""SELECT bk.bundle_id,bk.id AS booking_id,bk.application_number,p.login,b.bed_number,bk.bundle_reply AS reply,bk.status,
+              CASE WHEN lower(p.login)=lower(:login) THEN bp.check_out_date END AS check_out,
+              CASE WHEN lower(p.login)=lower(:login) THEN bk.booking_amount END AS booking_amount,
+              CASE WHEN lower(p.login)=lower(:login) AND bk.cancelled_by_user_id IS NOT NULL THEN bk.cancel_reason END AS cancel_reason FROM dorm_booking.bookings bk
+              JOIN dorm_booking.users p ON p.id=bk.person_user_id JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+              JOIN dorm_booking.beds b ON b.id=bp.bed_id WHERE bk.bundle_id=ANY(:ids)
+              ORDER BY bk.bundle_id,bk.id""",ids=[g['id'] for g in groups],login=u['login'])
+        for participant in participants:
+            group_id=participant['bundle_id']
+            participants_by_group.setdefault(group_id,[]).append({k:v for k,v in participant.items() if k!='bundle_id'})
+    bundle_payments={p['bundle_id']:p for p in rows(db,"""SELECT p.bundle_id,p.state,p.capture_due_at,
+        clock_timestamp() AS server_now,EXISTS(SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bundle_id=p.bundle_id
+            AND (bk.actual_check_in_at IS NOT NULL OR bk.status IN ('NO_SHOW','COMPLETED'))) AS consumed
+        FROM dorm_booking.gpb_payment_orders p WHERE p.bundle_id=ANY(CAST(:ids AS bigint[]))""",ids=[g['id'] for g in groups])} if groups else {}
+    for g in groups:
+        g['participants']=participants_by_group.get(g['id'],[])
+        payment=bundle_payments.get(g['id'])
+        if payment:
+            g['payment_provider']='GPB_TEST'
+            g['payment_status']=payment['state']
+            g['self_cancel_until']=payment['capture_due_at']
+            g['payment_cancel_allowed']=bool(g['is_initiator'] and g['status'] in ('PENDING_ADMIN','CONFIRMED')
+                and payment['state']=='HELD' and payment['capture_due_at'] and payment['server_now']<payment['capture_due_at'] and not payment['consumed'])
+        # Membership was verified above. Share the common number and places,
+        # but not another participant's individual fee or technical period.
+        g['display_booking_id']=next((p.get('application_number') or p['booking_id'] for p in g['participants']
+            if p['login'].lower()==g['initiator_login'].lower()),None)
+    db.commit()
+    for event in events: _schedule_onec_system_event(background_tasks,event)
+    return groups
+
+
+class BundleDecisionIn(BaseModel):
+    action: Literal['accept','decline','cancel']
+
+
+@app.post('/api/booking-bundles/{bundle_id}/decision')
+def booking_bundle_decision(bundle_id:int,body:BundleDecisionIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    try:
+        group=row(db,"""SELECT g.*,i.login AS initiator_login FROM dorm_booking.booking_bundles g JOIN dorm_booking.users i ON i.id=g.initiator_id
+            WHERE g.id=:id AND g.home_org_id=:org FOR UPDATE OF g""",id=bundle_id,org=u['organization_id'])
+        if not group: fail('Заявка не найдена',404)
+        mine=rows(db,"""SELECT bk.id,bk.bundle_reply,bk.admin_confirmed_at FROM dorm_booking.bookings bk JOIN dorm_booking.users p ON p.id=bk.person_user_id
+            WHERE bk.bundle_id=:id AND p.organization_id=:org AND lower(p.login)=lower(:login)""",id=bundle_id,org=u['organization_id'],login=u['login'])
+        if not mine: fail('Заявка не найдена',404)
+        before=bundle_event_snapshot(db,bundle_id)
+        if group['status']=='WAITING' and scalar(db,'SELECT expires_at<=clock_timestamp() FROM dorm_booking.booking_bundles WHERE id=:id',id=bundle_id):
+            scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'EXPIRED')",id=bundle_id)
+            events=bundle_events(db,bundle_id,before,f'/api/booking-bundles/{bundle_id}/decision');db.commit()
+            for event in events: _schedule_onec_system_event(background_tasks,event)
+            return {'status':'EXPIRED'}
+        initiator=group['initiator_login'].lower()==u['login'].lower()
+        if body.action=='cancel':
+            if not initiator: fail('Отменить всю заявку может только инициатор',403)
+            if group['status']=='CONFIRMED' and scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND actual_check_in_at IS NOT NULL AND status='CONFIRMED')",id=bundle_id):
+                fail('После заселения обратитесь к администратору.',409)
+            payment=row(db,"""SELECT state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders WHERE bundle_id=:id FOR UPDATE""",id=bundle_id)
+            if payment:
+                if payment['state']!='HELD' or not payment['capture_due_at'] or payment['server_now']>=payment['capture_due_at'] or scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND (actual_check_in_at IS NOT NULL OR status IN ('NO_SHOW','COMPLETED')))",id=bundle_id):
+                    fail('Срок отмены истёк или размещение уже началось. Обратитесь к администратору.',409)
+            elif group['status']=='CONFIRMED' and not scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND status='CONFIRMED' AND auto_confirmed AND admin_confirmed_at+cancellation_hours_snapshot*interval '1 hour'>clock_timestamp())",id=bundle_id):
+                fail('Срок самостоятельной отмены истёк. Обратитесь к администратору.',409)
+            if group['status'] not in ('WAITING','PENDING_ADMIN','CONFIRMED'): fail('Заявка уже закрыта',409)
+            scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED')",id=bundle_id); status='CANCELLED'
+        else:
+            if initiator or group['status']!='WAITING' or not any(x['bundle_reply']=='WAITING' for x in mine):
+                fail('Подтверждение уже обработано',409)
+            db.execute(text("UPDATE dorm_booking.bookings SET bundle_reply=:reply WHERE id=ANY(:ids) AND bundle_reply='WAITING'"),{'reply':'ACCEPTED' if body.action=='accept' else 'DECLINED','ids':[x['id'] for x in mine]})
+            if body.action=='decline':
+                scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'DECLINED')",id=bundle_id); status='DECLINED'
+            else:
+                try:
+                    with db.begin_nested():
+                        scalar(db,'SELECT dorm_booking.confirm_booking_bundle(:id)',id=bundle_id)
+                except SQLAlchemyError:
+                    scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED')",id=bundle_id)
+                status=scalar(db,'SELECT status FROM dorm_booking.booking_bundles WHERE id=:id',id=bundle_id)
+        log(db,u,'BOOKING_BUNDLE_'+body.action.upper(),'booking_bundles',bundle_id,status)
+        events=bundle_events(db,bundle_id,before,f'/api/booking-bundles/{bundle_id}/decision')
+        db.commit()
+        for event in events: _schedule_onec_system_event(background_tasks,event)
+        return {'status':status}
+    except SQLAlchemyError as e:
+        db.rollback();raise wrap_db_error(e)
+
+
+# Expire reservations even when no participant visits the site. PostgreSQL row locks
+# and SKIP LOCKED make this safe with multiple API workers.
+_bundle_expiry_stop = None
+
+@app.on_event('startup')
+def start_bundle_expiry_worker():
+    import threading
+    global _bundle_expiry_stop
+    _bundle_expiry_stop=threading.Event()
+    stop=_bundle_expiry_stop
+    def loop():
+        global engine
+        while not stop.wait(15):
+            try:
+                if engine is None: engine=create_engine(DATABASE_URL,pool_pre_ping=True,future=True)
+                with Session(engine) as db:
+                    events=expire_booking_bundles(db);db.commit()
+                for event in events: _deliver_onec_system_event(event)
+            except Exception:
+                logging.getLogger('dorm_booking.bundles').exception('Booking bundle expiration failed')
+            try:
+                if engine is not None:
+                    with Session(engine) as db:
+                        expire_joint_invite_links(db);db.commit()
+            except Exception:
+                logging.getLogger('dorm_booking.bundles').exception('Joint invitation expiration failed')
+    threading.Thread(target=loop,name='booking-bundle-expiry',daemon=True).start()
+
+@app.on_event('shutdown')
+def stop_bundle_expiry_worker():
+    if _bundle_expiry_stop is not None: _bundle_expiry_stop.set()
+
+
 BOOKINGS_QUERY="""
- SELECT bk.id,bk.organization_id,bk.booking_mode,bk.person_user_id,
+ SELECT bk.id,bk.application_number,bk.organization_id,bk.booking_mode,bk.person_user_id,bk.bundle_id,bk.bundle_reply,
+ bg.status AS bundle_status,bg.kind AS bundle_kind,
+ (bk.status='CONFIRMED' AND bk.actual_check_in_at IS NULL AND COALESCE(bk.planned_arrival_at<=now(),COALESCE(bp.check_in_date,qp.check_in_date)<=(now() AT TIME ZONE 'Europe/Moscow')::date)) AS no_show_allowed,
+ initiator.login AS bundle_initiator_login,
+ bk.management_organization_id,
  CASE WHEN bk.status='CANCELLED' AND bk.cancelled_by_user_id IS NOT NULL
       THEN 'CANCELLED_BY_ADMIN' ELSE bk.status END AS status,
- bk.cancel_reason,bk.cancelled_by_user_id,
- bk.booking_amount,bk.tariff_amount_snapshot AS monthly_tariff_snapshot,bk.created_at,bk.admin_confirmed_at,bk.auto_confirmed,
+ bk.cancel_reason,bk.cancelled_by_user_id,bk.actual_check_in_at,bk.planned_arrival_at,
+ to_char(bk.planned_arrival_at AT TIME ZONE host.timezone,'HH24:MI') AS planned_arrival_time,
+ bk.booking_amount,bk.booking_offset_percent,bk.booking_offset_amount,bk.tariff_amount_snapshot AS monthly_tariff_snapshot,bk.created_at,bk.admin_confirmed_at,bk.auto_confirmed,bk.cancellation_hours_snapshot,
  bk.student_user_id,bk.guest_access_id,bk.tariff_id, home.short_name AS person_organization_name,
  pool.inventory_mode AS pool_inventory_mode,
  (SELECT count(*) FROM dorm_booking.quota_pool_beds member WHERE member.pool_id=pool.id)::INTEGER AS pool_linked_beds,
@@ -2657,6 +4034,8 @@ BOOKINGS_QUERY="""
  bp.bed_id, b.bed_number,r.room_number,f.floor_number, bu.name AS building_name,
  bu.id AS building_id,bu.address, c.id AS category_id, c.name AS category_name, concat_ws(' ',u.last_name,u.first_name,u.middle_name) AS full_name,u.gender,u.education_basis,u.login AS person_login
  FROM dorm_booking.bookings bk
+ LEFT JOIN dorm_booking.booking_bundles bg ON bg.id=bk.bundle_id
+ LEFT JOIN dorm_booking.users initiator ON initiator.id=bg.initiator_id
  LEFT JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
  LEFT JOIN dorm_booking.quota_slot_periods qp ON qp.id=bk.quota_slot_period_id
  LEFT JOIN dorm_booking.quota_slots qs ON qs.id=qp.slot_id
@@ -2669,6 +4048,7 @@ BOOKINGS_QUERY="""
  JOIN dorm_booking.buildings bu ON bu.id=t.building_id
  JOIN dorm_booking.users u ON u.id=bk.person_user_id
  LEFT JOIN dorm_booking.organizations home ON home.id=u.organization_id
+ JOIN dorm_booking.organizations host ON host.id=bk.organization_id
 """
 
 
@@ -2696,9 +4076,26 @@ def my_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
         server_now = scalar(db, 'SELECT clock_timestamp()')
         for booking in bookings:
             confirmed_at = booking.get('admin_confirmed_at')
-            if booking.get('status') == 'CONFIRMED' and booking.get('auto_confirmed') and confirmed_at:
-                booking['self_cancel_until'] = confirmed_at + timedelta(hours=24)
+            if booking.get('status') == 'CONFIRMED' and booking.get('auto_confirmed') and confirmed_at and not booking.get('actual_check_in_at'):
+                booking['self_cancel_until'] = confirmed_at + timedelta(seconds=cancellation_seconds(booking.get('cancellation_hours_snapshot',DEFAULT_CANCELLATION_HOURS)))
                 booking['self_cancel_server_now'] = server_now
+    if bookings:
+        payment_rows=rows(db,"""SELECT booking_id,state,capture_due_at,authorized_at,amount_minor,clock_timestamp() AS server_now
+            FROM dorm_booking.gpb_payment_orders WHERE booking_id=ANY(CAST(:ids AS bigint[]))""",
+            ids=[b['id'] for b in bookings if not b.get('bundle_id')])
+        payments={p['booking_id']:p for p in payment_rows}
+        for booking in bookings:
+            p=payments.get(booking['id'])
+            if not p: continue
+            booking['payment_provider']='GPB_TEST'
+            booking['payment_status']=p['state']
+            booking['payment_amount']=p['amount_minor']/100
+            booking['payment_capture_due_at']=p['capture_due_at']
+            booking['self_cancel_until']=p['capture_due_at']
+            booking['self_cancel_server_now']=p['server_now']
+            booking['payment_cancel_allowed']=(p['state']=='HELD' and p['capture_due_at'] and
+                p['server_now']<p['capture_due_at'] and not booking['actual_check_in_at'] and
+                booking['status'] in ('PENDING_ADMIN','CONFIRMED'))
     # Batch media lookup: no per-booking queries, and never use another organization's photos.
     if bookings:
         images=rows(db,"""SELECT organization_id,bed_id,comfort_category_id,relative_path,original_filename
@@ -2730,7 +4127,7 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             owner_user_id = owner['person_user_id']
             booking_context = _onec_booking_context(db, booking_id, int(owner['booking_organization_id']))
         else:
-            booking_context = row(db, """SELECT bk.id,bk.organization_id,bk.booking_mode,bk.status,
+            booking_context = row(db, """SELECT bk.id,bk.application_number,bk.organization_id,bk.booking_mode,bk.status,
                 bp.bed_id,sl.pool_id,qp.id AS quota_slot_period_id,
                 COALESCE(bp.check_in_date,qp.check_in_date) AS check_in_date,
                 COALESCE(bp.check_out_date,qp.check_out_date) AS check_out_date
@@ -2741,13 +4138,25 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
               WHERE bk.id=:bid AND bk.person_user_id=:uid""", bid=booking_id, uid=owner_user_id)
         if not booking_context:
             fail('Заявка не найдена',404)
+        if scalar(db,'SELECT bundle_id FROM dorm_booking.bookings WHERE id=:id',id=booking_id):
+            fail('Используйте карточку общей заявки для отмены',409)
+        if scalar(db,'SELECT actual_check_in_at FROM dorm_booking.bookings WHERE id=:id FOR UPDATE',id=booking_id):
+            fail('После заселения обратитесь к администратору.',409)
         bed_id = int(booking_context['bed_id']) if booking_context.get('bed_id') else None
         pool_id = int(booking_context['pool_id']) if booking_context.get('pool_id') else None
         previous_bed_status = None
         if bed_id:
             before = _onec_bed_registry_row(db, int(booking_context['organization_id']), bed_id)
             previous_bed_status = before.get('occupancy_status') if before else None
-        scalar(db,'SELECT dorm_booking.cancel_booking_by_student(:bid,:uid)',bid=booking_id,uid=owner_user_id)
+        payment=row(db,"""SELECT state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders
+            WHERE booking_id=:bid FOR UPDATE""",bid=booking_id)
+        if payment:
+            if payment['state']!='HELD' or not payment['capture_due_at'] or payment['server_now']>=payment['capture_due_at']:
+                fail('Срок самостоятельной отмены истёк или средства уже списываются. Обратитесь к администратору.',409)
+            if not scalar(db,"UPDATE dorm_booking.bookings SET status='CANCELLED',cancelled_at=clock_timestamp() WHERE id=:bid AND person_user_id=:uid AND status IN ('PENDING_ADMIN','CONFIRMED') AND actual_check_in_at IS NULL RETURNING id",bid=booking_id,uid=owner_user_id):
+                fail('Бронирование уже закрыто.',409)
+        else:
+            scalar(db,'SELECT dorm_booking.cancel_booking_by_student(:bid,:uid)',bid=booking_id,uid=owner_user_id)
         log(db,u,'BOOKING_CANCELLED','bookings',booking_id,'Отмена пользователем')
         after = _onec_bed_registry_row(db, int(booking_context['organization_id']), bed_id) if bed_id else None
         event = {
@@ -2759,12 +4168,12 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             'occupancy_status': (after.get('occupancy_status') if after else ('SLOT_FREE' if pool_id else None)),
             'check_in_date': str(booking_context['check_in_date'])[:10] if booking_context.get('check_in_date') else None,
             'check_out_date': str(booking_context['check_out_date'])[:10] if booking_context.get('check_out_date') else None,
-            'summary': f'Пользователь отменил заявку №{booking_id}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
+            'summary': f'Пользователь отменил заявку №{booking_context.get("application_number") or booking_id}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
         }
         _store_onec_system_event(db, event)
         db.commit()
         _schedule_onec_system_event(background_tasks, event)
-        return {'ok':True}
+        return {'ok':True,**({'payment_status':'RELEASE_PENDING'} if payment else {})}
     except HTTPException:
         db.rollback()
         raise
@@ -2776,6 +4185,215 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
 def org_admin(u):
     roles(u,'ORG_ADMIN')
     return u['organization_id']
+
+
+# University-to-university grants. Canonical inventory is always owned by the source.
+class UniversityBedTransferIn(BaseModel):
+    bed_ids: list[int] = Field(default_factory=list, max_length=10000)
+    expected_bed_ids: list[int] = Field(max_length=10000)
+
+
+class UniversityTransferPauseIn(BaseModel):
+    paused: bool
+
+
+def university_transfer_scope(db, u, write=False):
+    oid = university_admin(db, u)
+    if write and u.get('platform_support_mode'):
+        fail('Передача доступна только администратору вуза', 403)
+    return oid
+
+
+@app.get('/api/admin/university-transfers')
+def university_transfers(db: Session=Depends(db_session), u: dict=Depends(current_user)):
+    oid = university_transfer_scope(db, u)
+    partners = rows(db, """SELECT o.id,o.name,o.short_name,o.city,o.brand_logo_url,o.status,o.platform_blocked_at
+      FROM dorm_booking.university_partnerships p JOIN dorm_booking.organizations o
+        ON o.id=CASE WHEN p.first_id=:org THEN p.second_id ELSE p.first_id END
+      WHERE (p.first_id=:org OR p.second_id=:org) AND o.organization_type='UNIVERSITY'
+      ORDER BY lower(COALESCE(o.short_name,o.name)),o.id""", org=oid)
+    items = rows(db, """SELECT x.*,dorm_booking.university_bed_transfer_busy(x.bed_id) AS busy,
+      recipient.name AS recipient_name, (x.recipient_id=:org) AS read_only,
+      EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=x.bed_id AND bp.status='ACTIVE'
+        AND bp.check_in_date<= (now() AT TIME ZONE 'Europe/Moscow')::date AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date) AS occupied_now,
+      (SELECT m.relative_path FROM dorm_booking.media_files m WHERE m.building_id=x.building_id ORDER BY m.is_primary DESC,m.sort_order,m.id LIMIT 1) AS photo_path
+      FROM dorm_booking.university_transferred_inventory x JOIN dorm_booking.organizations recipient ON recipient.id=x.recipient_id
+      WHERE x.owner_id=:org OR x.recipient_id=:org ORDER BY x.building_name,x.floor_number,x.room_number,x.bed_number""", org=oid)
+    for item in items:
+        item['photo_url']=media_location(item['photo_path']) if item.get('photo_path') else None
+        item.pop('photo_path',None)
+    return {'organization_id':oid,'partners':partners,'incoming':[x for x in items if x['recipient_id']==oid],
+            'outgoing':[x for x in items if x['owner_id']==oid], 'read_only':bool(u.get('platform_support_mode'))}
+
+
+@app.get('/api/admin/university-transfers/partners')
+def university_transfer_partners(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=university_transfer_scope(db,u)
+    partners=rows(db,"""WITH related AS (
+        SELECT CASE WHEN first_id=:org THEN second_id ELSE first_id END AS id
+        FROM dorm_booking.university_partnerships WHERE first_id=:org OR second_id=:org
+      ), counts AS (
+        SELECT recipient_id AS id,count(*) AS outgoing,0::bigint AS incoming
+          FROM dorm_booking.university_bed_transfers WHERE owner_id=:org GROUP BY recipient_id
+        UNION ALL SELECT owner_id,0::bigint,count(*) FROM dorm_booking.university_bed_transfers WHERE recipient_id=:org GROUP BY owner_id
+      ), totals AS (SELECT id,sum(outgoing)::int AS outgoing,sum(incoming)::int AS incoming FROM counts GROUP BY id)
+      SELECT o.id,o.name,o.short_name,o.city,o.brand_logo_url,o.status,o.platform_blocked_at,
+        COALESCE(t.outgoing,0) AS outgoing,COALESCE(t.incoming,0) AS incoming,
+        EXISTS(SELECT 1 FROM dorm_booking.university_transfer_booking_pauses p WHERE p.owner_id=o.id AND p.recipient_id=:org) AS paused
+      FROM related r JOIN dorm_booking.organizations o ON o.id=r.id LEFT JOIN totals t ON t.id=o.id
+      ORDER BY lower(COALESCE(o.short_name,o.name)),o.id""",org=oid)
+    return {'partners':partners,'read_only':bool(u.get('platform_support_mode'))}
+
+
+@app.get('/api/admin/university-transfers/buildings')
+def university_received_buildings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=university_transfer_scope(db,u)
+    return rows(db,"""WITH scoped AS MATERIALIZED (
+      SELECT x.bed_id,x.owner_id,r.building_id,b.status AS bed_status,
+          EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp
+           LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+           WHERE bp.bed_id=b.id AND bp.status='ACTIVE'
+           AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date
+           AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+           AND (bp.period_type='EXISTING_OCCUPANCY' OR (bk.status='CONFIRMED' AND bk.actual_check_in_at IS NOT NULL))) AS occupied,
+          EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id AND bp.status='ACTIVE'
+           AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date
+           AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date) AS blocked
+      FROM dorm_booking.university_bed_transfers x JOIN dorm_booking.beds b ON b.id=x.bed_id
+      JOIN dorm_booking.rooms r ON r.id=b.room_id WHERE x.recipient_id=:org
+    ), counts AS (
+      SELECT s.building_id,s.owner_id,count(*) FILTER(WHERE s.bed_status<>'ARCHIVED')::int AS total_beds,
+        count(*) FILTER(WHERE s.bed_status<>'ARCHIVED' AND s.occupied)::int AS occupied_beds,
+        count(*) FILTER(WHERE a.bed_id IS NOT NULL AND NOT s.blocked
+          AND NOT EXISTS(SELECT 1 FROM dorm_booking.university_transfer_booking_pauses p WHERE p.owner_id=s.owner_id AND p.recipient_id=:org))::int AS free_beds
+      FROM scoped s LEFT JOIN dorm_booking.available_now_beds a ON a.bed_id=s.bed_id
+      GROUP BY s.building_id,s.owner_id
+    ) SELECT bu.id,bu.name,bu.address,bu.district,bu.building_layout,bu.allow_guests,bu.settlement_category,bu.status,
+      c.owner_id,o.short_name AS owner_short_name,c.total_beds,c.occupied_beds,c.free_beds,
+      (SELECT CASE WHEN m.relative_path LIKE '/media/%' OR m.relative_path LIKE '/api/media/s3/%' THEN m.relative_path
+             ELSE '/media/' || ltrim(m.relative_path,'/') END FROM dorm_booking.media_files m WHERE m.building_id=bu.id
+       ORDER BY m.is_primary DESC,m.sort_order,m.id LIMIT 1) AS photo_url
+      FROM counts c JOIN dorm_booking.buildings bu ON bu.id=c.building_id JOIN dorm_booking.organizations o ON o.id=c.owner_id
+      ORDER BY lower(o.short_name),bu.name,bu.id""",org=oid)
+
+
+@app.get('/api/admin/university-transfers/{recipient_id}/beds')
+def university_transfer_candidates(recipient_id: int, db: Session=Depends(db_session), u: dict=Depends(current_user)):
+    oid = university_transfer_scope(db,u)
+    if recipient_id==oid or not scalar(db,"SELECT 1 FROM dorm_booking.university_partnerships WHERE first_id=LEAST(:org,:id) AND second_id=GREATEST(:org,:id)",org=oid,id=recipient_id):
+        fail('Вуз не найден',404)
+    return rows(db,"""SELECT b.id AS bed_id,b.bed_number,b.status,bu.name AS building_name,bu.id AS building_id,
+      f.floor_number,r.room_number,r.id AS room_id,x.recipient_id,
+      dorm_booking.university_bed_transfer_busy(b.id) AS busy,
+      (b.status='ACTIVE' AND r.status='ACTIVE' AND f.status='ACTIVE' AND bu.status='ACTIVE'
+       AND (bl.id IS NULL OR bl.status='ACTIVE')) AS published
+      FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+      JOIN dorm_booking.floors f ON f.id=r.floor_id JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+      LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
+      LEFT JOIN dorm_booking.university_bed_transfers x ON x.bed_id=b.id
+      WHERE b.organization_id=:org AND (b.status='ACTIVE' OR x.recipient_id=:recipient)
+      ORDER BY bu.name,f.floor_number,r.room_number,b.bed_number,b.id""",org=oid,recipient=recipient_id)
+
+
+@app.put('/api/admin/university-transfers/{recipient_id}/beds')
+def university_transfer_save(recipient_id:int, body:UniversityBedTransferIn, db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=university_transfer_scope(db,u,write=True)
+    wanted=set(body.bed_ids)
+    if recipient_id==oid or any(i<=0 for i in wanted): fail('Неверные параметры передачи',422)
+    try:
+        # Serialize edits of a pair, and lock the canonical beds in stable order.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),{'key':f'university-transfer:{oid}:{recipient_id}'})
+        partner=row(db,"""SELECT o.id,o.status,o.platform_blocked_at FROM dorm_booking.organizations o JOIN dorm_booking.university_partnerships p ON p.first_id=LEAST(:org,o.id) AND p.second_id=GREATEST(:org,o.id) WHERE o.id=:id AND o.organization_type='UNIVERSITY' FOR SHARE OF p,o""",org=oid,id=recipient_id)
+        if not partner: fail('Передача возможна только вузу',403)
+        existing={x['bed_id'] for x in rows(db,"SELECT bed_id FROM dorm_booking.university_bed_transfers WHERE owner_id=:org AND recipient_id=:recipient",org=oid,recipient=recipient_id)}
+        if existing!=set(body.expected_bed_ids):
+            fail('Состав передачи изменился. Откройте список заново.',409)
+        added,removed=wanted-existing,existing-wanted
+        if added and (partner['status']!='ACTIVE' or partner['platform_blocked_at'] is not None): fail('Вуз-получатель отключён',409)
+        changed=sorted(added|removed)
+        if changed:
+            locked=rows(db,"SELECT id FROM dorm_booking.beds WHERE organization_id=:org AND id=ANY(:ids) ORDER BY id FOR UPDATE",org=oid,ids=changed)
+            if len(locked)!=len(changed): fail('Можно передавать только собственные места',403)
+            unavailable=rows(db,"""SELECT b.id FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+               JOIN dorm_booking.floors f ON f.id=r.floor_id JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+               LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
+               WHERE b.id=ANY(:ids) AND (dorm_booking.university_bed_transfer_busy(b.id)
+               OR (b.id=ANY(CAST(:added AS bigint[])) AND (b.status<>'ACTIVE' OR r.status<>'ACTIVE' OR f.status<>'ACTIVE' OR bu.status<>'ACTIVE' OR (bl.id IS NOT NULL AND bl.status<>'ACTIVE') OR EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers x WHERE x.bed_id=b.id))))""",ids=changed,added=sorted(added))
+            if unavailable: fail('Места нельзя изменить: '+', '.join(str(x['id']) for x in unavailable)+' (бронь, пул, неактивное или уже переданное место)',409)
+            db.execute(text("SELECT set_config('dorm_booking.transfer_actor',:actor,true)"),{'actor':str(u['id'])})
+            for bid in sorted(added):
+                db.execute(text("INSERT INTO dorm_booking.university_bed_transfers(bed_id,owner_id,recipient_id,created_by) VALUES(:bed,:org,:recipient,:actor)"),dict(bed=bid,org=oid,recipient=recipient_id,actor=u['id']))
+            if removed: db.execute(text("DELETE FROM dorm_booking.university_bed_transfers WHERE owner_id=:org AND recipient_id=:recipient AND bed_id=ANY(:ids)"),dict(org=oid,recipient=recipient_id,ids=sorted(removed)))
+            for org in (oid,recipient_id):
+                log(db,u,'UNIVERSITY_BED_TRANSFER_CHANGED','organizations',recipient_id,'Изменён состав переданных мест',{'owner_id':oid,'recipient_id':recipient_id,'added':sorted(added),'removed':sorted(removed)},org_id=org)
+        db.commit()
+        return {'ok':True,'added':len(added),'removed':len(removed),'total':len(wanted)}
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as e:
+        db.rollback(); raise wrap_db_error(e)
+
+
+class UniversityTransferSelectionIn(BaseModel):
+    bed_ids: list[int] = Field(min_length=1,max_length=10000)
+    return_beds: bool = False
+
+
+@app.post('/api/admin/university-transfers/{recipient_id}/selection')
+def university_transfer_selection(recipient_id:int,body:UniversityTransferSelectionIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=university_transfer_scope(db,u,write=True)
+    requested=set(body.bed_ids)
+    if any(i<=0 for i in requested): fail('Неверные ID мест',422)
+    existing={x['bed_id'] for x in rows(db,"SELECT bed_id FROM dorm_booking.university_bed_transfers WHERE owner_id=:org AND recipient_id=:recipient",org=oid,recipient=recipient_id)}
+    if body.return_beds and not requested<=existing: fail('Выбранные места не переданы этому вузу',409)
+    wanted=existing-requested if body.return_beds else existing|requested
+    if len(wanted)>10000: fail('Превышен допустимый размер передачи',422)
+    return university_transfer_save(recipient_id,UniversityBedTransferIn(bed_ids=sorted(wanted),expected_bed_ids=sorted(existing)),db,u)
+
+
+@app.post('/api/admin/university-transfers/{partner_id}/terminate')
+def university_transfer_terminate(partner_id:int,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=university_transfer_scope(db,u,write=True)
+    a,b=sorted((oid,partner_id))
+    if a==b: fail('Неверный партнёр',422)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),{'key':f'university-partnership:{a}:{b}'})
+        if not row(db,"SELECT first_id FROM dorm_booking.university_partnerships WHERE first_id=:a AND second_id=:b FOR UPDATE",a=a,b=b): fail('Партнёрство не найдено',404)
+        if scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE partnership_first_id=:a AND partnership_second_id=:b)",a=a,b=b):
+            fail('Сначала верните все переданные места в реестре с учётом бронирований',409)
+        db.execute(text("DELETE FROM dorm_booking.university_transfer_booking_pauses WHERE (owner_id=:a AND recipient_id=:b) OR (owner_id=:b AND recipient_id=:a)"),dict(a=a,b=b))
+        db.execute(text("DELETE FROM dorm_booking.university_partnerships WHERE first_id=:a AND second_id=:b"),dict(a=a,b=b))
+        for org in (a,b): log(db,u,'UNIVERSITY_PARTNERSHIP_CHANGED','organizations',b if org==a else a,'Партнёрство прекращено',{'first_id':a,'second_id':b,'active':False},org_id=org)
+        db.commit()
+        return {'ok':True}
+    except HTTPException:
+        db.rollback();raise
+    except SQLAlchemyError as e:
+        db.rollback();raise wrap_db_error(e)
+
+
+@app.post('/api/admin/university-transfers/{owner_id}/booking-pause')
+def university_transfer_pause(owner_id:int,body:UniversityTransferPauseIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    recipient=university_transfer_scope(db,u,write=True)
+    if owner_id==recipient: fail('Неверный владелец',422)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),{'key':f'university-transfer:{owner_id}:{recipient}'})
+        grants=rows(db,"""SELECT b.id FROM dorm_booking.beds b JOIN dorm_booking.university_bed_transfers x ON x.bed_id=b.id
+         WHERE x.owner_id=:owner AND x.recipient_id=:recipient ORDER BY b.id FOR UPDATE OF b""",owner=owner_id,recipient=recipient)
+        if not scalar(db,"SELECT 1 FROM dorm_booking.university_partnerships WHERE first_id=LEAST(:owner,:recipient) AND second_id=GREATEST(:owner,:recipient) FOR SHARE",owner=owner_id,recipient=recipient): fail('Партнёрство не найдено',404)
+        current=bool(scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.university_transfer_booking_pauses WHERE owner_id=:owner AND recipient_id=:recipient)",owner=owner_id,recipient=recipient))
+        if current!=body.paused:
+            if body.paused:
+                db.execute(text("INSERT INTO dorm_booking.university_transfer_booking_pauses(owner_id,recipient_id) VALUES(:owner,:recipient) ON CONFLICT DO NOTHING"),dict(owner=owner_id,recipient=recipient))
+            else:
+                db.execute(text("DELETE FROM dorm_booking.university_transfer_booking_pauses WHERE owner_id=:owner AND recipient_id=:recipient"),dict(owner=owner_id,recipient=recipient))
+            for org in (owner_id,recipient):
+                log(db,u,'UNIVERSITY_TRANSFER_BOOKING_PAUSE','organizations',owner_id,'Изменена доступность переданных мест',{'owner_id':owner_id,'recipient_id':recipient,'paused':body.paused},org_id=org)
+        db.commit(); return {'ok':True,'paused':body.paused}
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as e:
+        db.rollback(); raise wrap_db_error(e)
 
 
 # Partnership lifecycle: the original invitation row remains the unique university/operator pair.
@@ -2844,6 +4462,54 @@ def platform_partners(db: Session = Depends(db_session), u: dict = Depends(curre
       WHERE m.university_id IS NOT NULL AND m.partner_id IS NOT NULL AND pa.status='APPROVED'
         AND pa.host_removed_at IS NULL ORDER BY m.id""")
     return {'universities': universities, 'partners': partners, 'links': links, 'statuses': status_catalog(db,'partnership')}
+
+
+class UniversityPartnershipIn(BaseModel):
+    first_id: int = Field(gt=0)
+    second_id: int = Field(gt=0)
+    active: bool = True
+
+
+@app.get('/api/platform/university-partnerships')
+def platform_university_partnerships(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'PLATFORM_ADMIN')
+    return rows(db,"""SELECT p.first_id,p.second_id,a.short_name AS first_name,b.short_name AS second_name,
+      (SELECT count(*)::int FROM dorm_booking.university_bed_transfers t
+       WHERE t.partnership_first_id=p.first_id AND t.partnership_second_id=p.second_id) AS bed_count
+      FROM dorm_booking.university_partnerships p JOIN dorm_booking.organizations a ON a.id=p.first_id
+      JOIN dorm_booking.organizations b ON b.id=p.second_id ORDER BY lower(a.short_name),lower(b.short_name)""")
+
+
+@app.post('/api/platform/university-partnerships')
+def platform_university_partnership_change(body:UniversityPartnershipIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'PLATFORM_ADMIN')
+    a,b=sorted((body.first_id,body.second_id))
+    if a==b: fail('Выберите два разных ВУЗа',422)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:key))"),{'key':f'university-partnership:{a}:{b}'})
+        orgs=rows(db,"""SELECT id,status,platform_blocked_at FROM dorm_booking.organizations
+          WHERE id IN (:a,:b) AND organization_type='UNIVERSITY' ORDER BY id FOR SHARE""",a=a,b=b)
+        if len(orgs)!=2: fail('Партнёрство возможно только между двумя ВУЗами',422)
+        existing=row(db,"SELECT first_id FROM dorm_booking.university_partnerships WHERE first_id=:a AND second_id=:b FOR UPDATE",a=a,b=b)
+        if body.active:
+            if any(o['status']!='ACTIVE' or o['platform_blocked_at'] is not None for o in orgs): fail('Один из ВУЗов отключён',409)
+            if not existing:
+                db.execute(text("INSERT INTO dorm_booking.university_partnerships(first_id,second_id,created_by) VALUES(:a,:b,:actor)"),dict(a=a,b=b,actor=u['id']))
+        elif existing:
+            if scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE partnership_first_id=:a AND partnership_second_id=:b)",a=a,b=b):
+                fail('Сначала верните все переданные места с учётом бронирований',409)
+            db.execute(text("DELETE FROM dorm_booking.university_transfer_booking_pauses WHERE (owner_id=:a AND recipient_id=:b) OR (owner_id=:b AND recipient_id=:a)"),dict(a=a,b=b))
+            db.execute(text("DELETE FROM dorm_booking.university_partnerships WHERE first_id=:a AND second_id=:b"),dict(a=a,b=b))
+        if bool(existing)!=body.active:
+            for org in (a,b):
+                log(db,u,'UNIVERSITY_PARTNERSHIP_CHANGED','organizations',b if org==a else a,
+                    'Партнёрство назначено' if body.active else 'Партнёрство прекращено',{'first_id':a,'second_id':b,'active':body.active},org_id=org)
+        db.commit()
+        return {'ok':True,'active':body.active}
+    except HTTPException:
+        db.rollback();raise
+    except SQLAlchemyError as e:
+        db.rollback();raise wrap_db_error(e)
 
 
 class PartnershipAction(BaseModel):
@@ -3160,46 +4826,107 @@ def download_partner_contract(invitation_id:int, db:Session=Depends(db_session),
         'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Vary':'Cookie'})
 
 
+# Read-only administrative calculations. The same scope/period rules as
+# scope_resident_gender() (v8.28), but evaluate each physical room/block once.
+# scoped_beds is supplied by the caller and contains only authorized bed IDs.
+ADMIN_RESIDENT_GENDER_CTES = """
+ gender_scopes AS MATERIALIZED (
+    SELECT DISTINCT (r.block_id IS NOT NULL) AS is_block,
+           COALESCE(r.block_id,r.id) AS scope_id
+    FROM scoped_beds s JOIN dorm_booking.beds b ON b.id=s.bed_id
+    JOIN dorm_booking.rooms r ON r.id=b.room_id
+ ), gender_scope_rooms AS MATERIALIZED (
+    SELECT r.id,g.is_block,g.scope_id FROM gender_scopes g
+    JOIN dorm_booking.rooms r ON r.block_id=g.scope_id WHERE g.is_block
+    UNION ALL
+    SELECT scope_id,is_block,scope_id FROM gender_scopes WHERE NOT is_block
+ ), resident_gender AS MATERIALIZED (
+    SELECT r.is_block,r.scope_id,
+      CASE WHEN count(DISTINCT u.gender) FILTER(WHERE u.gender IN ('MALE','FEMALE'))>1 THEN 'CONFLICT'
+           ELSE COALESCE(min(u.gender) FILTER(WHERE u.gender IN ('MALE','FEMALE')),'ANY') END AS policy
+    FROM gender_scope_rooms r JOIN dorm_booking.beds b ON b.room_id=r.id
+    JOIN dorm_booking.bed_periods bp ON bp.bed_id=b.id
+    LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id AND bk.status IN ('PENDING_ADMIN','CONFIRMED')
+    JOIN dorm_booking.users u ON u.id=COALESCE(bk.person_user_id,bp.existing_user_id)
+    WHERE bp.status='ACTIVE' AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+      AND ((bp.period_type='BOOKING' AND bk.id IS NOT NULL) OR bp.period_type='EXISTING_OCCUPANCY')
+    GROUP BY r.is_block,r.scope_id
+ )"""
+ADMIN_EFFECTIVE_BED_GENDER_SQL = """dorm_booking.combined_gender_policy(
+    ARRAY[bu.gender_policy,f.gender_policy,bl.gender_policy,r.gender_policy,
+          b.gender_policy,COALESCE(rg.policy,'ANY')]::varchar[])"""
+
+# Preserve the eligibility rules of available_now_beds (v6.26); do not
+# repeatedly expand that view (and its per-bed nested gender function).
+ADMIN_BUILDING_METRICS_SQL = f"""WITH scoped_beds AS MATERIALIZED (
+    SELECT id AS bed_id FROM dorm_booking.beds WHERE organization_id=:org
+), {ADMIN_RESIDENT_GENDER_CTES},
+occupied_now AS MATERIALIZED (
+    SELECT bp.bed_id,
+      bool_or(bp.check_out_date>CURRENT_DATE AND
+        (bp.period_type='EXISTING_OCCUPANCY' OR (bk.status='CONFIRMED' AND bk.actual_check_in_at IS NOT NULL))) AS occupied_legacy,
+      bool_or(bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date) AS occupied_moscow
+    FROM scoped_beds s JOIN dorm_booking.bed_periods bp ON bp.bed_id=s.bed_id
+    LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+    WHERE bp.status='ACTIVE' AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date
+      AND bp.check_out_date>LEAST(CURRENT_DATE,(now() AT TIME ZONE 'Europe/Moscow')::date)
+    GROUP BY bp.bed_id
+), bed_metrics AS (
+    SELECT r.building_id,
+      count(*) FILTER(WHERE b.status<>'ARCHIVED')::int AS total_beds,
+      count(*) FILTER(WHERE b.status='ACTIVE')::int AS published_beds,
+      count(*) FILTER(WHERE occ.occupied_legacy)::int AS occupied_beds,
+      count(*) FILTER(WHERE b.status='ACTIVE' AND r.status='ACTIVE' AND f.status='ACTIVE'
+        AND bu.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
+        AND cc.is_active AND (bl.id IS NULL OR bl.status='ACTIVE')
+        AND {ADMIN_EFFECTIVE_BED_GENDER_SQL}<>'CONFLICT'
+        AND EXISTS(SELECT 1 FROM dorm_booking.booking_fee_policies fp WHERE fp.organization_id=o.id)
+        AND EXISTS(SELECT 1 FROM dorm_booking.bed_tariff_links l
+          JOIN dorm_booking.tariffs t ON t.id=l.tariff_id
+          WHERE l.bed_id=b.id AND l.organization_id=b.organization_id
+            AND t.organization_id=o.id AND t.building_id=bu.id
+            AND t.comfort_category_id=r.comfort_category_id AND t.room_capacity=r.capacity AND t.status='ACTIVE')
+        AND NOT COALESCE(occ.occupied_moscow,false))::int AS free_beds
+    FROM scoped_beds s JOIN dorm_booking.beds b ON b.id=s.bed_id
+    JOIN dorm_booking.rooms r ON r.id=b.room_id
+    JOIN dorm_booking.floors f ON f.id=r.floor_id
+    JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+    JOIN dorm_booking.organizations o ON o.id=b.organization_id
+    LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
+    LEFT JOIN dorm_booking.comfort_categories cc ON cc.id=r.comfort_category_id
+    LEFT JOIN resident_gender rg ON rg.is_block=(r.block_id IS NOT NULL) AND rg.scope_id=COALESCE(r.block_id,r.id)
+    LEFT JOIN occupied_now occ ON occ.bed_id=b.id
+    GROUP BY r.building_id
+)
+SELECT b.id,b.name,o.city AS city,b.address,b.district,b.status,b.allow_guests,b.building_layout,b.settlement_category,
+    COALESCE(m.total_beds,0) AS total_beds,COALESCE(m.published_beds,0) AS published_beds,
+    COALESCE(m.occupied_beds,0) AS occupied_beds,COALESCE(m.free_beds,0) AS free_beds,
+    (SELECT count(*)::integer FROM dorm_booking.quota_pools pool
+     WHERE pool.building_id=b.id AND pool.status='ACTIVE') AS active_pools,
+    (SELECT CASE WHEN m.relative_path LIKE '/media/%' OR m.relative_path LIKE '/api/media/s3/%' THEN m.relative_path
+            ELSE '/media/' || ltrim(m.relative_path,'/') END
+     FROM dorm_booking.media_files m WHERE m.building_id=b.id
+     ORDER BY m.is_primary DESC,m.sort_order,m.id LIMIT 1) AS photo_url
+FROM dorm_booking.buildings b JOIN dorm_booking.organizations o ON o.id=b.organization_id
+LEFT JOIN bed_metrics m ON m.building_id=b.id WHERE b.organization_id=:org ORDER BY b.id"""
+
+
 @app.get('/api/admin/dashboard')
 def admin_dashboard(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
-    return {
-      'stats':row(db,"""SELECT
+    buildings=rows(db,ADMIN_BUILDING_METRICS_SQL,org=oid)
+    stats=row(db,"""SELECT
       (SELECT count(*) FROM dorm_booking.buildings WHERE organization_id=:org)::INTEGER AS buildings,
       (SELECT count(*) FROM dorm_booking.beds WHERE organization_id=:org AND status<>'ARCHIVED')::INTEGER AS beds,
       (SELECT count(*) FROM dorm_booking.beds WHERE organization_id=:org AND status='ACTIVE')::INTEGER AS published,
-      (SELECT count(*) FROM dorm_booking.available_now_beds WHERE organization_id=:org)::INTEGER AS free_exact,
       (SELECT coalesce(sum(currently_free_quantity),0) FROM dorm_booking.available_now_quota_pools WHERE organization_id=:org)::INTEGER AS free_quota,
-      (SELECT count(*) FROM dorm_booking.bookings WHERE organization_id=:org AND status='PENDING_ADMIN')::INTEGER AS pending,
-      (SELECT count(*) FROM dorm_booking.bookings WHERE organization_id=:org AND status='CONFIRMED')::INTEGER AS confirmed,
+      (SELECT count(DISTINCT (bundle_id IS NOT NULL, COALESCE(bundle_id,id))) FROM dorm_booking.bookings WHERE management_organization_id=:org AND status='PENDING_ADMIN')::INTEGER AS pending,
+      (SELECT count(DISTINCT (bundle_id IS NOT NULL, COALESCE(bundle_id,id))) FROM dorm_booking.bookings WHERE management_organization_id=:org AND status='CONFIRMED')::INTEGER AS confirmed,
       (SELECT count(*) FROM dorm_booking.quota_pools WHERE organization_id=:org AND status='ACTIVE')::INTEGER AS quota_pools,
       (SELECT count(*) FROM dorm_booking.guest_accesses WHERE host_organization_id=:org
-         AND status IN ('WAITING_STUDENT','WAITING_ADMIN'))::INTEGER AS guest_requests""",org=oid),
-      'buildings':rows(db,"""SELECT b.id,b.name,o.city AS city,b.address,b.district,b.status,b.allow_guests,b.building_layout,b.settlement_category,
-      (SELECT count(*)::integer FROM dorm_booking.beds bed
-        JOIN dorm_booking.rooms room ON room.id=bed.room_id
-        WHERE room.building_id=b.id AND bed.status<>'ARCHIVED') AS total_beds,
-      (SELECT count(*)::integer FROM dorm_booking.beds bed
-        JOIN dorm_booking.rooms room ON room.id=bed.room_id
-        WHERE room.building_id=b.id AND bed.status='ACTIVE') AS published_beds,
-      (SELECT count(*)::integer FROM dorm_booking.beds bed
-        JOIN dorm_booking.rooms room ON room.id=bed.room_id
-        WHERE room.building_id=b.id AND EXISTS (
-          SELECT 1 FROM dorm_booking.bed_periods bp
-          WHERE bp.bed_id=bed.id AND bp.status='ACTIVE'
-            AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date AND bp.check_out_date>CURRENT_DATE)) AS occupied_beds,
-      (SELECT count(*)::integer FROM dorm_booking.available_now_beds a
-        WHERE a.building_id=b.id) AS free_beds,
-      (SELECT count(*)::integer FROM dorm_booking.quota_pools pool
-        WHERE pool.building_id=b.id AND pool.status='ACTIVE') AS active_pools,
-      (SELECT CASE WHEN m.relative_path LIKE '/media/%' OR m.relative_path LIKE '/api/media/s3/%' THEN m.relative_path
-              ELSE '/media/' || ltrim(m.relative_path,'/') END
-       FROM dorm_booking.media_files m WHERE m.building_id=b.id
-       ORDER BY m.is_primary DESC,m.sort_order,m.id LIMIT 1) AS photo_url
-      FROM dorm_booking.buildings b
-      JOIN dorm_booking.organizations o ON o.id=b.organization_id
-      WHERE b.organization_id=:o ORDER BY b.id""",o=oid)
-    }
+         AND status IN ('WAITING_STUDENT','WAITING_ADMIN'))::INTEGER AS guest_requests""",org=oid)
+    stats['free_exact']=sum(b['free_beds'] for b in buildings)
+    return {'stats':stats,'buildings':buildings}
 
 
 @app.get('/api/admin/buildings/{building_id}/rooms')
@@ -3233,7 +4960,7 @@ def admin_blocks(building_id: Optional[int] = None, floor_id: Optional[int] = No
                  db: Session = Depends(db_session), u: dict = Depends(current_user)):
     """All persisted blocks in the tenant, for the room editor; no inferred blocks."""
     oid = org_admin(u)
-    return rows(db, """SELECT bl.id,bl.code,bl.name,bl.gender_policy,bl.floor_id,bl.building_id,bl.status,
+    return rows(db, """SELECT bl.id,bl.code,bl.name,bl.gender_policy,bl.gender_policy_declared,dorm_booking.effective_block_gender_policy(bl.id) AS effective_gender_policy,bl.floor_id,bl.building_id,bl.status,
           f.floor_number,(SELECT count(*) FROM dorm_booking.rooms r WHERE r.block_id=bl.id)::INTEGER AS rooms_count
           FROM dorm_booking.blocks bl JOIN dorm_booking.floors f ON f.id=bl.floor_id
           WHERE bl.organization_id=:org
@@ -3251,7 +4978,7 @@ def admin_floor_rooms(floor_id: int, db: Session = Depends(db_session),
         WHERE id=:id AND organization_id=:org''', id=floor_id, org=org_id)
     if not floor:
         fail('Этаж не найден', 404)
-    result = rows(db, '''SELECT id,room_number,capacity,status,block_id,gender_policy,
+    result = rows(db, '''SELECT id,room_number,capacity,status,block_id,gender_policy,gender_policy_declared,dorm_booking.effective_room_gender_policy(id) AS effective_gender_policy,
         comfort_category_id FROM dorm_booking.rooms
         WHERE floor_id=:floor AND organization_id=:org
         ORDER BY room_number,id''', floor=floor_id, org=org_id)
@@ -3262,7 +4989,7 @@ def admin_floor_rooms(floor_id: int, db: Session = Depends(db_session),
 def admin_room_list(db: Session = Depends(db_session),
                     u: dict = Depends(current_user)):
     org_id = org_admin(u)
-    return rows(db, '''SELECT r.id,r.room_number,r.capacity,r.status,r.block_id,r.floor_id,r.building_id,
+    return rows(db, '''SELECT r.id,r.room_number,r.capacity,r.status,r.block_id,r.floor_id,r.building_id,r.comfort_category_id,
         bl.name AS block_name, f.floor_number,bu.name AS building_name
         FROM dorm_booking.rooms r
         JOIN dorm_booking.floors f ON f.id=r.floor_id
@@ -3283,7 +5010,7 @@ BED_OCCUPANCY_STATUS_SQL = f"""CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELS
     SELECT MIN(CASE
         WHEN bp.period_type='EXISTING_OCCUPANCY' AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
         WHEN bp.period_type='BOOKING' AND bk.status='CONFIRMED'
-            AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
+            AND bk.actual_check_in_at IS NOT NULL AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
         WHEN bp.period_type='MAINTENANCE' AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 2
         WHEN bp.period_type='BOOKING' AND bk.status='PENDING_ADMIN' THEN 3
         WHEN bp.period_type='BOOKING' AND bk.status='CONFIRMED' THEN 4
@@ -3309,12 +5036,15 @@ END END"""
 
 # Aggregate periods and tariff links once per organization, rather than evaluating
 # correlated subqueries for every bed. Keep all date/status semantics of the export.
-INVENTORY_PHYSICAL_SQL = f"""WITH period_state AS (
+INVENTORY_PHYSICAL_SQL = f"""WITH scoped_beds AS MATERIALIZED (
+    SELECT id AS bed_id FROM dorm_booking.beds WHERE organization_id=:o
+    UNION ALL SELECT bed_id FROM dorm_booking.university_bed_transfers WHERE recipient_id=:o
+), period_state AS (
     SELECT bp.bed_id,
       MIN(CASE
         WHEN bp.period_type='EXISTING_OCCUPANCY' AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
         WHEN bp.period_type='BOOKING' AND bk.status='CONFIRMED'
-            AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
+            AND bk.actual_check_in_at IS NOT NULL AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
         WHEN bp.period_type='MAINTENANCE' AND bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 2
         WHEN bp.period_type='BOOKING' AND bk.status='PENDING_ADMIN' THEN 3
         WHEN bp.period_type='BOOKING' AND bk.status='CONFIRMED' THEN 4
@@ -3323,10 +5053,10 @@ INVENTORY_PHYSICAL_SQL = f"""WITH period_state AS (
         ELSE NULL END) AS priority,
       COUNT(*) FILTER (WHERE bp.check_in_date<={BED_OCCUPANCY_TODAY_SQL})>0 AS occupied,
       TRUE AS future_occupied
-    FROM dorm_booking.bed_periods bp
+    FROM scoped_beds scoped JOIN dorm_booking.bed_periods bp ON bp.bed_id=scoped.bed_id
     LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
       AND bk.organization_id=bp.organization_id
-    WHERE bp.organization_id=:o AND bp.status='ACTIVE'
+    WHERE bp.status='ACTIVE' 
       AND bp.check_out_date>{BED_OCCUPANCY_TODAY_SQL}
     GROUP BY bp.bed_id
 ), tariff_state AS (
@@ -3336,12 +5066,11 @@ INVENTORY_PHYSICAL_SQL = f"""WITH period_state AS (
         'occupant_category',lt.occupant_category,'citizenship_category',lt.citizenship_category,
         'season_id',lt.season_id,'status',lt.status) ORDER BY lt.tariff_number) AS tariff_links,
       COUNT(*) FILTER (WHERE lt.status='ACTIVE')>0 AS has_active_tariff
-    FROM dorm_booking.bed_tariff_links link
+    FROM scoped_beds scoped JOIN dorm_booking.bed_tariff_links link ON link.bed_id=scoped.bed_id
     JOIN dorm_booking.tariffs lt ON lt.id=link.tariff_id AND lt.organization_id=link.organization_id
-    WHERE link.organization_id=:o
     GROUP BY link.bed_id
 )
-SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,
+SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,b.gender_policy_declared,
     b.tariff_id, COALESCE(ts.tariff_links,'[]'::jsonb) AS tariff_links,
     t.tariff_number,t.amount AS tariff_amount,t.billing_unit AS tariff_unit,
     t.occupant_category AS tariff_occupant_category,
@@ -3350,14 +5079,12 @@ SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,
     r.capacity,r.status AS room_status,r.comfort_category_id,
     r.block_id,bl.name AS block_name,
     f.status AS floor_status,bu.status AS building_status,bl.status AS block_status,
-    CASE WHEN 'MALE' IN (b.gender_policy,r.gender_policy,bl.gender_policy,f.gender_policy,bu.gender_policy)
-          AND 'FEMALE' IN (b.gender_policy,r.gender_policy,bl.gender_policy,f.gender_policy,bu.gender_policy)
-         THEN 'CONFLICT'
-         WHEN 'MALE' IN (b.gender_policy,r.gender_policy,bl.gender_policy,f.gender_policy,bu.gender_policy) THEN 'MALE'
-         WHEN 'FEMALE' IN (b.gender_policy,r.gender_policy,bl.gender_policy,f.gender_policy,bu.gender_policy) THEN 'FEMALE'
-         ELSE 'ANY' END AS effective_gender_policy,
+    dorm_booking.effective_bed_gender_policy(b.id) AS effective_gender_policy,
     pb.pool_id,f.floor_number,bu.name AS building_name,bu.id AS building_id,c.name AS category_name,
-    b.gender_policy AS gender_policy,
+    b.gender_policy AS gender_policy, transfer.recipient_id AS transfer_recipient_id,
+    transfer_recipient.short_name AS transfer_recipient_name,
+    b.organization_id AS owner_organization_id, owner_org.short_name AS owner_organization_name,
+    (b.organization_id<>:o) AS transfer_read_only,
     CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELSE CASE COALESCE(ps.priority,5)
       WHEN 1 THEN 'OCCUPIED' WHEN 2 THEN 'UNAVAILABLE'
       WHEN 3 THEN 'APPLICATION' WHEN 4 THEN 'RESERVED'
@@ -3366,7 +5093,7 @@ SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,
     END END AS occupancy_status,
     COALESCE(ps.occupied,FALSE) AS occupied,
     COALESCE(ps.future_occupied,FALSE) AS future_occupied
-FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+FROM scoped_beds scoped JOIN dorm_booking.beds b ON b.id=scoped.bed_id JOIN dorm_booking.rooms r ON r.id=b.room_id
 JOIN dorm_booking.buildings bu ON bu.id=r.building_id
 JOIN dorm_booking.floors f ON f.id=r.floor_id
 LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
@@ -3375,11 +5102,17 @@ LEFT JOIN dorm_booking.tariffs t ON t.id=b.tariff_id AND t.organization_id=b.org
 LEFT JOIN period_state ps ON ps.bed_id=b.id
 LEFT JOIN tariff_state ts ON ts.bed_id=b.id
 LEFT JOIN dorm_booking.quota_pool_beds pb ON pb.bed_id=b.id AND pb.organization_id=b.organization_id
+LEFT JOIN dorm_booking.university_bed_transfers transfer ON transfer.bed_id=b.id
+LEFT JOIN dorm_booking.organizations transfer_recipient ON transfer_recipient.id=transfer.recipient_id
+JOIN dorm_booking.organizations owner_org ON owner_org.id=b.organization_id
 WHERE b.organization_id=:o ORDER BY bu.name,f.floor_number,r.room_number,b.bed_number"""
 
 
 def _onec_bed_registry_row(db: Session, organization_id: int, bed_id: int):
-    query = INVENTORY_PHYSICAL_SQL.replace(
+    query = admin_occupancy_sql(INVENTORY_PHYSICAL_SQL).replace(
+        'SELECT id AS bed_id FROM dorm_booking.beds WHERE organization_id=:o\n    UNION ALL SELECT bed_id FROM dorm_booking.university_bed_transfers WHERE recipient_id=:o',
+        'SELECT id AS bed_id FROM dorm_booking.beds WHERE organization_id=:o AND id=:bed',
+    ).replace(
         'WHERE b.organization_id=:o ORDER BY',
         'WHERE b.organization_id=:o AND b.id=:bed ORDER BY',
     )
@@ -3387,7 +5120,7 @@ def _onec_bed_registry_row(db: Session, organization_id: int, bed_id: int):
 
 
 def _onec_booking_context(db: Session, booking_id: int, organization_id: int):
-    return row(db, """SELECT bk.id,bk.organization_id,bk.booking_mode,bk.status,
+    return row(db, """SELECT bk.id,bk.application_number,bk.organization_id,bk.booking_mode,bk.status,
         bp.bed_id,sl.pool_id,qp.id AS quota_slot_period_id,
         COALESCE(bp.check_in_date,qp.check_in_date) AS check_in_date,
         COALESCE(bp.check_out_date,qp.check_out_date) AS check_out_date
@@ -3415,11 +5148,17 @@ def _deliver_onec_system_event(event: dict):
                 if 200 <= response.status < 300:
                     return
                 last_error = f'HTTP {response.status}'
+        except urllib.error.HTTPError as exc:
+            last_error = f'HTTP {exc.code}'
+            exc.close()
+            # Permanent validation/auth failures must not retry the same payload.
+            if 400 <= exc.code < 500 and exc.code not in (408,429):
+                break
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_error = type(exc).__name__
         if attempt < 3:
             time.sleep(0.2 * attempt)
-    logger.warning('1C event delivery failed after 3 attempts (event_id=%s): %s', event.get('event_id'), last_error)
+    logger.warning('1C event delivery failed after %s attempt(s) (event_id=%s): %s; committed events remain in outbox', attempt, event.get('event_id'), last_error)
 
 
 def _store_onec_system_event(db: Session, event: dict):
@@ -3454,6 +5193,30 @@ def inventory_form_options(db:Session=Depends(db_session),u:dict=Depends(current
     }
 
 
+def admin_group_arrival_condition(period_alias, booking_alias):
+    # Confirmed is a reservation until actual arrival is recorded.
+    return (f"AND {booking_alias}.actual_check_in_at IS NOT NULL "
+            f"AND {period_alias}.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1")
+
+
+def admin_occupancy_sql(sql, period_alias='bp', booking_alias='bk'):
+    old = (f"WHEN {period_alias}.period_type='BOOKING' AND {booking_alias}.status='CONFIRMED'\n"
+           f"            AND {period_alias}.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1")
+    new = (f"WHEN {period_alias}.period_type='BOOKING' AND {booking_alias}.status='CONFIRMED'\n"
+           f"            {admin_group_arrival_condition(period_alias, booking_alias)}")
+    return sql.replace(old,new,1)
+
+
+def admin_inventory_physical_sql():
+    # Both the admin inventory and the 1C connector share the same actual-arrival rule.
+    return (admin_occupancy_sql(INVENTORY_PHYSICAL_SQL)
+        .replace('), period_state AS (', '), '+ADMIN_RESIDENT_GENDER_CTES+', period_state AS (', 1)
+        .replace('dorm_booking.effective_bed_gender_policy(b.id)', ADMIN_EFFECTIVE_BED_GENDER_SQL, 1)
+        .replace('LEFT JOIN period_state ps ON ps.bed_id=b.id',
+                 'LEFT JOIN resident_gender rg ON rg.is_block=(r.block_id IS NOT NULL) AND rg.scope_id=COALESCE(r.block_id,r.id)\nLEFT JOIN period_state ps ON ps.bed_id=b.id', 1)
+        .replace('WHERE b.organization_id=:o ORDER BY', 'ORDER BY', 1))
+
+
 @app.get('/api/admin/inventory')
 def inventory(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
@@ -3469,7 +5232,7 @@ def inventory(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     if not scalar(db, """SELECT EXISTS(SELECT 1 FROM information_schema.columns
           WHERE table_schema='dorm_booking' AND table_name='tariffs' AND column_name='tariff_number')"""):
         fail('Не выполнена миграция v6.21: отсутствует номер тарифа внутри организации.',503)
-    physical=rows(db, INVENTORY_PHYSICAL_SQL, o=oid)
+    physical=rows(db, admin_inventory_physical_sql(), o=oid)
     # One catalog of eligible options for each bed, not N per-bed tariff selections.
     options=rows(db,"""SELECT t.id,t.tariff_number,t.building_id,t.comfort_category_id,t.room_capacity,
            t.amount,t.billing_unit,t.occupant_category,t.citizenship_category,t.season_id
@@ -3510,9 +5273,40 @@ def inventory(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     return {'beds':physical,'quotas':quotas,'tariff_options':options,'catalog_readiness':readiness}
 
 
+def collapse_admin_bookings(records):
+    """One display row per application; retain the physical records for actions."""
+    grouped={}
+    for booking in records:
+        key=('bundle',booking['bundle_id']) if booking.get('bundle_id') else ('single',booking['id'])
+        grouped.setdefault(key,[]).append(booking)
+    result=[]
+    for (kind,_),members in grouped.items():
+        if kind=='single':
+            result.append(members[0]); continue
+        members=sorted(members,key=lambda b:b['id'])
+        # The initiating bed is submitted first; its number is shared with students.
+        initiator_login=(members[0].get('bundle_initiator_login') or '').lower()
+        first=next((b for b in members if initiator_login and (b.get('person_login') or '').lower()==initiator_login),members[0])
+        active=[b for b in members if b['status'] in ('PENDING_ADMIN','CONFIRMED')]
+        status=next((x for x in ('PENDING_ADMIN','CONFIRMED','CANCELLED_BY_ADMIN','CANCELLED','NO_SHOW','COMPLETED')
+                     if any(b['status']==x for b in members)),first['status'])
+        if not active and first.get('bundle_kind')=='HOSTEL_MULTI' and any(b['status']=='NO_SHOW' for b in members):
+            status='NO_SHOW'
+        cancelled=next((b for b in members if b['status']=='CANCELLED_BY_ADMIN'),None)
+        result.append({**first,'status':status,
+            'booking_amount':sum((b.get('booking_amount') or 0) for b in members),
+            'check_out':max((b['check_out'] for b in members if b.get('check_out')),default=None),
+            'cancel_reason':cancelled.get('cancel_reason') if cancelled else first.get('cancel_reason'),
+            'bundle_members':members,
+            'booking_offset_amount':(sum(b['booking_offset_amount'] for b in members if b.get('booking_offset_amount') is not None) if any(b.get('booking_offset_amount') is not None for b in members) else None),
+            'bundle_can_cancel':bool(active) and first.get('bundle_status') in ('WAITING','PENDING_ADMIN','CONFIRMED')})
+    return result
+
+
 @app.get('/api/admin/bookings')
 def admin_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
-    return rows(db,BOOKINGS_QUERY+' WHERE bk.organization_id=:oid ORDER BY bk.created_at DESC',oid=org_admin(u))
+    records=rows(db,BOOKINGS_QUERY+' WHERE bk.management_organization_id=:oid ORDER BY bk.created_at DESC,bk.id DESC',oid=org_admin(u))
+    return collapse_admin_bookings(records)
 
 
 class PublishRequest(BaseModel):
@@ -3616,17 +5410,18 @@ def direct_bed_publication(
             target_status = 'ARCHIVED' if body.action == 'ARCHIVE' else 'INACTIVE'
             pending = [bed for bed in beds_to_update if bed['status'] != target_status]
             if body.action == 'RESTORE' and any(bed['status'] != 'ARCHIVED' for bed in pending):
-                fail('Восстанавливать можно только архивированные места', 409)
+                fail('Ввести в эксплуатацию можно только выведенные из эксплуатации места', 409)
             if body.action == 'ARCHIVE' and pending:
                 pending_ids = [bed['id'] for bed in pending]
                 blocked = rows(db, """SELECT b.id FROM dorm_booking.beds b
                     WHERE b.organization_id=:org AND b.id=ANY(:ids) AND (
                       EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds pb WHERE pb.bed_id=b.id)
+                      OR EXISTS (SELECT 1 FROM dorm_booking.university_bed_transfers tr WHERE tr.bed_id=b.id)
                       OR EXISTS (SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
                         AND bp.status='ACTIVE' AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date))""",
                     org=oid, ids=pending_ids)
                 if blocked:
-                    fail('Нельзя архивировать места с действующим или будущим периодом либо привязкой к пулу. ID: ' + ', '.join(str(b['id']) for b in blocked), 409)
+                    fail('Нельзя вывести из эксплуатации места с действующим или будущим периодом, привязкой к пулу или передачей другому вузу. ID: ' + ', '.join(str(b['id']) for b in blocked), 409)
             if pending:
                 db.execute(text('UPDATE dorm_booking.beds SET status=:status WHERE organization_id=:org AND id=ANY(:ids)'),
                     {'status':target_status,'org':oid,'ids':[bed['id'] for bed in pending]})
@@ -3635,7 +5430,7 @@ def direct_bed_publication(
             db.commit()
             return {'ok':True,'count':len(pending),'unchanged':len(ids)-len(pending),'status':'APPLIED'}
         if any(bed['status']=='ARCHIVED' for bed in beds_to_update):
-            fail('Сначала восстановите архивированные места в свободные неопубликованные',409)
+            fail('Сначала введите места в эксплуатацию',409)
         target_status = 'ACTIVE' if body.action == 'PUBLISH' else 'INACTIVE'
         pending_beds = [bed for bed in beds_to_update if bed['status'] != target_status]
         activated_room_ids = []
@@ -3652,7 +5447,7 @@ def direct_bed_publication(
                     ON cc.id = r.comfort_category_id
                     AND cc.organization_id = r.organization_id
                 WHERE r.organization_id = :org
-                  AND r.id = ANY(:room_ids)
+                  AND r.id = ANY(CAST(:room_ids AS bigint[]))
                   AND r.status = 'INACTIVE'
                 ORDER BY r.id
                 FOR UPDATE OF r
@@ -4233,6 +6028,10 @@ def faculty_building_delete(faculty_id: int, building_id: int, db: Session=Depen
 
 @app.post('/api/admin/buildings')
 def add_building(body:NewBuilding,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return _add_building(body,db,u)
+
+
+def _add_building(body:NewBuilding,db:Session,u:dict,*,commit=True):
     oid=org_admin(u)
     try:
         if body.building_layout not in ('CORRIDOR','BLOCK','APARTMENT','MIXED'):
@@ -4260,7 +6059,7 @@ def add_building(body:NewBuilding,db:Session=Depends(db_session),u:dict=Depends(
         db.execute(text('UPDATE dorm_booking.buildings SET code=:code WHERE id=:id AND organization_id=:org'),
                    {'code':generated_code,'id':bid,'org':oid})
         log(db,u,'BUILDING_CREATED','buildings',bid,body.name)
-        db.commit()
+        if commit: db.commit()
         return {'id':bid}
     except SQLAlchemyError as e:
         db.rollback()
@@ -4275,6 +6074,10 @@ class NewFloor(BaseModel):
 
 @app.post('/api/admin/floors')
 def add_floor(body:NewFloor,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return _add_floor(body,db,u)
+
+
+def _add_floor(body:NewFloor,db:Session,u:dict,*,commit=True):
     oid=org_admin(u)
     bid=row(db,'SELECT id FROM dorm_booking.buildings WHERE id=:id AND organization_id=:o',id=body.building_id,o=oid)
     if not bid:
@@ -4283,7 +6086,7 @@ def add_floor(body:NewFloor,db:Session=Depends(db_session),u:dict=Depends(curren
         fid=scalar(db,"""INSERT INTO dorm_booking.floors(organization_id,building_id,floor_number,gender_policy)
             VALUES(:o,:b,:n,:g) RETURNING id""",o=oid,b=body.building_id,n=body.floor_number,g=body.gender_policy)
         log(db,u,'FLOOR_CREATED','floors',fid)
-        db.commit()
+        if commit: db.commit()
         return {'id':fid}
     except SQLAlchemyError as e:
         db.rollback()
@@ -4302,6 +6105,10 @@ class NewRoom(BaseModel):
 
 @app.post('/api/admin/rooms')
 def add_room(body:NewRoom,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return _add_room(body,db,u)
+
+
+def _add_room(body:NewRoom,db:Session,u:dict,*,commit=True):
     oid=org_admin(u)
     if not row(db,"""SELECT f.id FROM dorm_booking.floors f
           WHERE f.id=:f AND f.building_id=:b AND f.organization_id=:org""",
@@ -4360,7 +6167,7 @@ def add_room(body:NewRoom,db:Session=Depends(db_session),u:dict=Depends(current_
            o=oid,b=body.building_id,f=body.floor_id,bl=body.block_id,c=body.category_id,
            num=body.room_number,cap=body.capacity,g=body.gender_policy)
         log(db,u,'ROOM_CREATED','rooms',rid)
-        db.commit()
+        if commit: db.commit()
         return {'id':rid}
     except SQLAlchemyError as e:
         db.rollback()
@@ -4478,7 +6285,7 @@ def admin_update_floor(floor_id:int,body:FloorUpdate,db:Session=Depends(db_sessi
     if not row(db,'SELECT id FROM dorm_booking.floors WHERE id=:id AND organization_id=:org',id=floor_id,org=oid):
         fail('Этаж не найден',404)
     try:
-        db.execute(text('''UPDATE dorm_booking.floors SET name=:name,gender_policy=:gender,status=:status
+        db.execute(text('''UPDATE dorm_booking.floors SET name=:name,gender_policy=COALESCE(:gender,gender_policy_declared),status=:status
                    WHERE id=:id AND organization_id=:org'''),{'name':body.name,'gender':body.gender_policy,
                    'status':body.status,'id':floor_id,'org':oid})
         log(db,u,'FLOOR_UPDATED','floors',floor_id)
@@ -4502,7 +6309,7 @@ def admin_update_block(block_id:int,body:BlockUpdate,db:Session=Depends(db_sessi
     if not row(db,'SELECT id FROM dorm_booking.blocks WHERE id=:id AND organization_id=:org',id=block_id,org=oid):
         fail('Блок не найден',404)
     try:
-        db.execute(text('UPDATE dorm_booking.blocks SET name=:name,gender_policy=:gender WHERE id=:id'),
+        db.execute(text('UPDATE dorm_booking.blocks SET name=:name,gender_policy=COALESCE(:gender,gender_policy_declared) WHERE id=:id'),
                    {'name':body.name.strip(),'gender':body.gender_policy,'id':block_id})
         log(db,u,'BLOCK_UPDATED','blocks',block_id)
         db.commit()
@@ -4538,7 +6345,7 @@ def admin_update_room(room_id:int,body:RoomUpdate,db:Session=Depends(db_session)
             fail('Неверный блок или в нём уже четыре комнаты',409)
     try:
         db.execute(text('''UPDATE dorm_booking.rooms SET room_number=:number,capacity=:cap,
-          comfort_category_id=:category,gender_policy=:gender,block_id=:block
+          comfort_category_id=:category,gender_policy=COALESCE(:gender,gender_policy_declared),block_id=:block
           WHERE id=:id AND organization_id=:org'''),
           {'number':body.room_number.strip(),'cap':body.capacity,'category':body.comfort_category_id,
            'gender':body.gender_policy,'block':body.block_id,'id':room_id,'org':oid})
@@ -4553,21 +6360,28 @@ def admin_update_room(room_id:int,body:RoomUpdate,db:Session=Depends(db_session)
 class NewBed(BaseModel):
     room_id:int
     bed_number:Optional[str]=None
+    gender_policy: str = "ANY"
 
 
 @app.post('/api/admin/beds')
 def add_bed(body:NewBed,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return _add_bed(body,db,u)
+
+
+def _add_bed(body:NewBed,db:Session,u:dict,*,commit=True):
     oid=org_admin(u)
     if not row(db,'SELECT 1 FROM dorm_booking.rooms WHERE id=:id AND organization_id=:o',id=body.room_id,o=oid):
         fail('Комната не найдена',404)
+    if body.gender_policy not in ('ANY','MALE','FEMALE'):
+        fail('Недопустимое ограничение по полу', 422)
     number=(body.bed_number or '').strip()
     if len(number)>64:
         fail('Номер койко-места не может быть длиннее 64 символов',422)
     try:
-        bid=scalar(db,"""INSERT INTO dorm_booking.beds(organization_id,room_id,bed_number)
-           VALUES(:o,:r,:number) RETURNING id""",o=oid,r=body.room_id,number=number or None)
+        bid=scalar(db,"""INSERT INTO dorm_booking.beds(organization_id,room_id,bed_number,gender_policy)
+           VALUES(:o,:r,:number,:gender) RETURNING id""",o=oid,r=body.room_id,number=number or None,gender=body.gender_policy)
         log(db,u,'BED_CREATED','beds',bid)
-        db.commit()
+        if commit: db.commit()
         return {'id':bid}
     except SQLAlchemyError as e:
         db.rollback()
@@ -4592,6 +6406,8 @@ def admin_edit_bed(bed_id: int, body: BedEdit,
         WHERE id=:id AND organization_id=:org''', id=bed_id, org=org_id)
     if not bed:
         fail('Место не найдено', 404)
+    if bed['status']=='ARCHIVED':
+        fail('Сначала введите койко-место в эксплуатацию',409)
     room_data = row(db, """SELECT building_id,comfort_category_id,capacity
         FROM dorm_booking.rooms WHERE id=:id""",id=bed['room_id'])
     ids = body.tariff_ids if body.tariff_ids is not None else ([body.tariff_id] if body.tariff_id else [])
@@ -4601,7 +6417,7 @@ def admin_edit_bed(bed_id: int, body: BedEdit,
              room_data['comfort_category_id'],room_data['capacity'],ids)
     try:
         db.execute(text('''UPDATE dorm_booking.beds SET bed_number=:number,
-             gender_policy=:gender, tariff_id=:tariff WHERE id=:id AND organization_id=:org'''),
+             gender_policy=COALESCE(:gender,gender_policy_declared), tariff_id=:tariff WHERE id=:id AND organization_id=:org'''),
             {'number':body.bed_number.strip(),'gender':body.gender_policy,
              'tariff':ids[0] if ids else None,'id':bed_id,'org':org_id})
         replace_inventory_tariffs(db,'bed',bed_id,org_id,ids)
@@ -4655,6 +6471,23 @@ IMPORT_GENDER_VALUES = {
     'ЖЕНСКИЙ':'FEMALE', 'ЖЕНЩИНЫ':'FEMALE', 'Ж':'FEMALE', 'FEMALE':'FEMALE',
     'ЛЮБОЙ':'ANY', 'ЛЮБОЙ ПОЛ':'ANY', 'БЕЗ ОГРАНИЧЕНИЙ':'ANY', 'ANY':'ANY',
 }
+
+
+def _static_inventory_gender(gender, *parents):
+    """Resolve Excel/manual input against permanent hierarchy only.
+
+    SQL triggers remain authoritative on write. Occupancy-derived restrictions
+    must not be copied back into the permanent fields by import or edit.
+    """
+    policies = {value for value in (gender, *parents) if value in ('MALE', 'FEMALE')}
+    if len(policies) > 1:
+        raise ValueError('Пол койко-места противоречит ограничению здания/этажа/блока/комнаты')
+    return next(iter(policies), 'ANY')
+
+
+def _room_parent_genders(room):
+    return tuple(room.get(key) for key in ('building_gender_policy', 'floor_gender_policy',
+                                           'block_gender_policy', 'room_gender_policy'))
 
 
 def _excel_choice(value, mapping):
@@ -5231,8 +7064,9 @@ def _build_inventory_reconciliation_plan(db: Session, org_id: int,
                     excel_gender = _excel_choice(record.get('gender_policy'), allowed_gender) or None
                     if excel_gender and excel_gender not in ('ANY', 'MALE', 'FEMALE'):
                         raise ValueError(f'Пол: «{record.get("gender_policy")}» — мужчины, женщины или без ограничений')
-                    compare_field('gender_policy', 'Ограничение по полу', excel_gender or 'ANY',
-                                  existing_bed.get('effective_gender_policy') or 'ANY')
+                    resolved_excel_gender = _static_inventory_gender(excel_gender or 'ANY', *_room_parent_genders(existing_bed))
+                    current_static_gender = _static_inventory_gender(existing_bed.get('gender_policy'), *_room_parent_genders(existing_bed))
+                    compare_field('gender_policy', 'Ограничение по полу', resolved_excel_gender, current_static_gender)
                 if 'tariff_numbers' in compared_columns:
                     excel_tariffs = sorted(_excel_tariff_numbers(record.get('tariff_numbers')))
                     current_tariffs = sorted(int(t['tariff_number']) for t in active_tariff_items(existing_bed)
@@ -5385,8 +7219,9 @@ def _build_inventory_reconciliation_plan(db: Session, org_id: int,
                     int(tariff['comfort_category_id']) != room_info['comfort_category_id'] or
                     int(tariff['room_capacity']) != room_info['capacity']):
                     raise ValueError(f'Тариф {label}: не соответствует общежитию, категории комфортности или вместимости ({room_info["capacity"]})')
+            resolved_gender = _static_inventory_gender(gender, *_room_parent_genders(room_info))
             new_beds[(room_ref, bed_number.casefold())] = {
-                'bed_number': bed_number, 'gender_policy': gender,
+                'bed_number': bed_number, 'gender_policy': gender, 'resolved_gender_policy': resolved_gender,
                 'tariff_ids': [int(t['id']) for t in chosen_tariffs],
                 'desired_status': desired_status or 'DRAFT', 'room_ref': room_ref,
                 'room_info': room_info, 'row_number': index,
@@ -5438,6 +7273,7 @@ def _build_inventory_reconciliation_plan(db: Session, org_id: int,
         actions.append({
             'id': bed_action_id, 'type': 'ADD_BED', 'category': 'beds',
             'bed_number': item['bed_number'], 'gender_policy': item['gender_policy'],
+            'resolved_gender_policy': item['resolved_gender_policy'],
             'tariff_ids': item['tariff_ids'], 'room_id': room_info.get('room_id'),
             'room_action_id': room_action_id, 'row_numbers': [item['row_number']],
             'label': (f'Место {item["bed_number"]} · {room_info["building_name"]}, '
@@ -5560,17 +7396,20 @@ async def import_beds_excel(
         return {'ok': False, 'imported': 0, 'total_errors': 1,
                 'errors': [{'row': 2, 'error': 'Нет строк для импорта'}]}
 
-    buildings = rows(db, """SELECT id,code,name,building_layout FROM dorm_booking.buildings
+    buildings = rows(db, """SELECT id,code,name,building_layout,gender_policy FROM dorm_booking.buildings
         WHERE organization_id=:o""", o=oid)
-    floors = rows(db, """SELECT id,building_id,floor_number,status FROM dorm_booking.floors
+    floors = rows(db, """SELECT id,building_id,floor_number,status,gender_policy FROM dorm_booking.floors
         WHERE organization_id=:o""", o=oid)
-    blocks = rows(db, """SELECT id,building_id,floor_id,name,code,status FROM dorm_booking.blocks
+    blocks = rows(db, """SELECT id,building_id,floor_id,name,code,status,gender_policy FROM dorm_booking.blocks
         WHERE organization_id=:o""", o=oid)
     categories = rows(db, """SELECT id,name,is_active FROM dorm_booking.comfort_categories
         WHERE organization_id=:o""", o=oid)
     rooms = rows(db, """SELECT id,building_id,floor_id,block_id,room_number,capacity,
-        comfort_category_id FROM dorm_booking.rooms WHERE organization_id=:o""", o=oid)
+        comfort_category_id,gender_policy FROM dorm_booking.rooms WHERE organization_id=:o""", o=oid)
     existing_rooms = {int(item['id']): item for item in rooms}
+    buildings_by_id = {int(item['id']): item for item in buildings}
+    floors_by_id = {int(item['id']): item for item in floors}
+    blocks_by_id = {int(item['id']): item for item in blocks}
     all_tariffs = rows(db, """SELECT id,tariff_number,building_id,comfort_category_id,
         room_capacity,status FROM dorm_booking.tariffs WHERE organization_id=:o""", o=oid)
     tariffs_by_id = {int(t['id']): t for t in all_tariffs}
@@ -5680,6 +7519,18 @@ async def import_beds_excel(
                         added = sum(1 for k in new_rooms if k[0] == 'new' and k[3] == block_ref)
                         if len(siblings) + added > 4:
                             raise ValueError(f'Блок «{block_name}»: допускается максимум 4 комнаты')
+
+            if room_id is not None:
+                current_room = existing_rooms[room_id]
+                policy_floor = current_room.get('floor_id')
+                policy_block = current_room.get('block_id')
+                policy_room = current_room.get('gender_policy')
+            else:
+                policy_floor, policy_block, policy_room = floor_id, block_ref, None
+            _static_inventory_gender(gender,
+                buildings_by_id.get(building_id, {}).get('gender_policy'),
+                floors_by_id.get(policy_floor, {}).get('gender_policy'),
+                blocks_by_id.get(policy_block, {}).get('gender_policy'), policy_room)
 
             # New template: organization-local tariff numbers (may be a comma-separated list).
             # Legacy global tariff ID column is kept only for older workbooks.
@@ -6201,7 +8052,46 @@ async def internal_onec_registry(request: Request, db: Session = Depends(db_sess
         WHERE id=:id AND status='ACTIVE' AND platform_blocked_at IS NULL""", id=org_id)
     if not organization:
         fail('Организация коннектора не найдена или отключена', 404)
-    items = rows(db, INVENTORY_PHYSICAL_SQL, o=org_id)
+    # The signed snapshot is limited to the configured owner's physical inventory.
+    # No resident information or password hashes are sent through this endpoint.
+    query = admin_occupancy_sql(INVENTORY_PHYSICAL_SQL).replace(
+        '    UNION ALL SELECT bed_id FROM dorm_booking.university_bed_transfers WHERE recipient_id=:o',''
+    ).replace('dorm_booking.effective_bed_gender_policy(b.id)', 'b.gender_policy')
+    items = rows(db, query, o=org_id)
+    # The optional documents table is checked once, not once for every bed.
+    document_blocker = ("WHEN scoped.building_bed_count=1 AND EXISTS(SELECT 1 FROM dorm_booking.documents d WHERE d.building_id=scoped.building_id AND d.organization_id=:org) THEN 'К общежитию привязаны документы.'" 
+        if scalar(db,"SELECT to_regclass('dorm_booking.documents') IS NOT NULL") else "")
+    metadata = {r['id']: r for r in rows(db, """WITH bed_scope AS (
+        SELECT b.id,b.room_id,r.building_id,b.onec_change_rule,b.onec_valid_from,b.onec_valid_to,
+          count(*) OVER(PARTITION BY b.room_id) AS room_bed_count,
+          count(*) OVER(PARTITION BY r.building_id) AS building_bed_count
+        FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id AND r.organization_id=b.organization_id
+        WHERE b.organization_id=:org
+      ), period_history AS (
+        SELECT bp.bed_id, TRUE AS has_history,
+          bool_or(bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+            AND (bp.status='ACTIVE' OR COALESCE(bk.status IN ('PENDING_ADMIN','CONFIRMED'),FALSE))) AS transfer_period_busy
+        FROM dorm_booking.bed_periods bp
+        LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id AND bk.organization_id=bp.organization_id
+        WHERE bp.organization_id=:org GROUP BY bp.bed_id
+      )
+      SELECT scoped.id,scoped.onec_change_rule,scoped.onec_valid_from,scoped.onec_valid_to,
+        COALESCE(h.has_history,FALSE) AS has_history,
+        COALESCE(h.transfer_period_busy,FALSE) AS transfer_period_busy,
+        CASE
+          WHEN scoped.building_bed_count=1 AND EXISTS(SELECT 1 FROM dorm_booking.booking_bundles g
+            JOIN dorm_booking.rooms r ON r.id=g.room_id WHERE r.building_id=scoped.building_id AND r.organization_id=:org)
+            THEN 'Есть история групповых заявок общежития.'
+          WHEN scoped.room_bed_count=1 AND EXISTS(SELECT 1 FROM dorm_booking.booking_bundles g WHERE g.room_id=scoped.room_id)
+            THEN 'Есть история групповых заявок комнаты.'
+          WHEN scoped.building_bed_count=1 AND EXISTS(SELECT 1 FROM dorm_booking.quota_pools q WHERE q.building_id=scoped.building_id AND q.organization_id=:org)
+            THEN 'В общежитии есть количественные пулы.'
+          WHEN scoped.building_bed_count=1 AND EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+            JOIN dorm_booking.tariffs t ON t.id=bk.tariff_id WHERE t.building_id=scoped.building_id AND t.organization_id=:org)
+            THEN 'Тарифы общежития связаны с историей бронирований.'
+          """ + document_blocker + """
+          ELSE '' END AS delete_structure_reason
+      FROM bed_scope scoped LEFT JOIN period_history h ON h.bed_id=scoped.id""", org=org_id)}
     return {
         'organization': organization,
         'beds': [{
@@ -6210,7 +8100,21 @@ async def internal_onec_registry(request: Request, db: Session = Depends(db_sess
             'block_name': item.get('block_name'), 'room_id': item['room_id'],
             'room_number': item['room_number'], 'bed_number': item['bed_number'],
             'publication_status': item['status'], 'occupancy_status': item['occupancy_status'],
-            'pool_id': item.get('pool_id'),
+            'pool_id': item.get('pool_id'), 'category_name': item.get('category_name'), 'category_id': item.get('comfort_category_id'),
+            'gender_policy': item.get('gender_policy'), 'gender_policy_declared': item.get('gender_policy_declared'),
+            'tariff_amount': item.get('tariff_amount'), 'tariff_links': item.get('tariff_links') or [],
+            'tariff_id': item.get('tariff_id'), 'capacity': item.get('capacity'),
+            'transfer_recipient_id': item.get('transfer_recipient_id'), 'transfer_recipient_name': item.get('transfer_recipient_name'),
+            'future_occupied': bool(item.get('future_occupied')),
+            'has_history': bool(metadata.get(item['id'],{}).get('has_history')),
+            'delete_structure_reason': metadata.get(item['id'],{}).get('delete_structure_reason') or '',
+            'transfer_period_busy': bool(metadata.get(item['id'],{}).get('transfer_period_busy')),
+            'structure_active': (item.get('building_status')=='ACTIVE' and item.get('floor_status')=='ACTIVE'
+                and item.get('room_status')=='ACTIVE' and item.get('block_status') in (None,'ACTIVE')),
+            'structure_archived': any(item.get(k)=='ARCHIVED' for k in ('building_status','floor_status','block_status','room_status')),
+            'onec_change_rule': metadata.get(item['id'],{}).get('onec_change_rule'),
+            'onec_valid_from': metadata.get(item['id'],{}).get('onec_valid_from'),
+            'onec_valid_to': metadata.get(item['id'],{}).get('onec_valid_to'),
         } for item in items],
         'count': len(items),
         'checked_at': datetime.now(ZoneInfo('Europe/Moscow')).isoformat(),
@@ -6239,7 +8143,78 @@ async def internal_onec_pull(request: Request, db: Session = Depends(db_session)
                'created_at': item['created_at']} for item in items[:200]]
     return {'organization_id': org_id, 'events': events,
             'next_cursor': events[-1]['cursor'] if events else cursor,
-            'has_more': len(items)>200}
+            'has_more': len(items)>200,
+            'registry_revision': onec_registry_revision(db, org_id)}
+
+
+def onec_registry_revision(db, org_id):
+    return row(db, """SELECT COALESCE(r.inventory_revision,0) AS inventory_revision,
+        COALESCE(r.users_revision,0) AS users_revision,
+        (SELECT max(b.planned_arrival_at) FROM dorm_booking.bookings b
+         WHERE b.organization_id=:org AND b.status='CONFIRMED' AND b.planned_arrival_at<=now()) AS arrival_revision
+        FROM (SELECT CAST(:org AS bigint) AS organization_id) scope
+        LEFT JOIN dorm_booking.onec_registry_revisions r USING(organization_id)""", org=org_id) or {'inventory_revision':0,'users_revision':0,'arrival_revision':None}
+
+
+@app.get('/api/admin/onec/registry-details')
+def admin_onec_registry_details(db: Session=Depends(db_session), u: dict=Depends(current_user)):
+    # Personal details require a real organization administrator session, never merely a connector signature.
+    oid=org_admin(u)
+    return rows(db, """SELECT bp.id AS period_id,bp.bed_id,bp.period_type,bp.check_in_date AS check_in,
+      bp.check_out_date AS check_out,bk.id AS booking_id,bk.application_number,bk.status AS booking_status,
+      bk.actual_check_in_at,bk.planned_arrival_at,to_char(bk.planned_arrival_at AT TIME ZONE o.timezone,'HH24:MI') AS planned_arrival_time,
+      (bk.management_organization_id=:org) AS booking_manage_allowed,
+      (bk.status='CONFIRMED' AND bk.actual_check_in_at IS NULL AND bp.check_in_date<=(now() AT TIME ZONE o.timezone)::date AND bp.check_out_date>(now() AT TIME ZONE o.timezone)::date AND bk.management_organization_id=:org) AS arrival_allowed,
+      (bk.status='CONFIRMED' AND bk.actual_check_in_at IS NULL AND COALESCE(bk.planned_arrival_at<=now(),bp.check_in_date<=(now() AT TIME ZONE o.timezone)::date) AND bk.management_organization_id=:org) AS no_show_allowed,
+      bk.booking_amount,bk.booking_offset_percent,bk.booking_offset_amount,
+      COALESCE(bk.tariff_amount_snapshot,bp.onec_tariff_amount_snapshot) AS tariff_amount_snapshot,
+      COALESCE(bk.tariff_unit_snapshot,bp.onec_tariff_unit_snapshot) AS tariff_unit_snapshot,
+      bundle.kind AS bundle_kind,bundle.status AS bundle_status,
+      CASE WHEN person.organization_id=:org THEN person.login END AS person_login,
+      CASE WHEN person.organization_id=:org THEN concat_ws(' ',person.last_name,person.first_name,person.middle_name) END AS tenant_name,
+      CASE WHEN person.organization_id=:org THEN person.role END AS tenant_role,
+      CASE WHEN person.organization_id=:org THEN person.education_level END AS education_level,
+      CASE WHEN person.organization_id=:org THEN person.study_start_date END AS study_start_date,
+      CASE WHEN person.organization_id=:org THEN person.faculty END AS faculty,
+      CASE WHEN person.organization_id=:org THEN person.course_number END AS course_number,
+      CASE WHEN person.organization_id=:org THEN person.citizenship_category END AS citizenship_category,
+      COALESCE(bp.onec_contract,CASE WHEN bp.note LIKE '1С, сверка %; %' THEN split_part(bp.note,'; ',2) END) AS contract
+      FROM dorm_booking.bed_periods bp
+      JOIN dorm_booking.organizations o ON o.id=bp.organization_id
+      LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id AND bk.organization_id=bp.organization_id
+      LEFT JOIN dorm_booking.users person ON person.id=COALESCE(bp.existing_user_id,bk.person_user_id)
+      LEFT JOIN dorm_booking.booking_bundles bundle ON bundle.id=bk.bundle_id
+      WHERE bp.organization_id=:org AND bp.status='ACTIVE'
+        AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+      ORDER BY bp.bed_id,bp.check_in_date,bp.id""",org=oid)
+
+
+class OneCMetadataIn(BaseModel):
+    change_rule: Optional[str] = Field(default=None,max_length=255)
+    valid_from: Optional[date] = None
+    valid_to: Optional[date] = None
+    period_id: Optional[int] = Field(default=None,gt=0)
+    contract: Optional[str] = Field(default=None,max_length=255)
+
+
+@app.put('/api/admin/onec/beds/{bed_id}/metadata')
+def admin_onec_metadata(bed_id:int, body:OneCMetadataIn, db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    if body.valid_from and body.valid_to and body.valid_to<body.valid_from:
+        fail('Окончание действия не может быть раньше начала',422)
+    if not row(db,"SELECT id FROM dorm_booking.beds WHERE id=:bed AND organization_id=:org FOR UPDATE",bed=bed_id,org=oid):
+        fail('Койко-место не найдено',404)
+    if body.period_id is not None:
+        if not row(db,"SELECT id FROM dorm_booking.bed_periods WHERE id=:period AND bed_id=:bed AND organization_id=:org AND status='ACTIVE' FOR UPDATE",period=body.period_id,bed=bed_id,org=oid):
+            fail('Период проживания изменился. Обновите реестр.',409)
+        db.execute(text("UPDATE dorm_booking.bed_periods SET onec_contract=:contract WHERE id=:period AND organization_id=:org"),{'contract':body.contract or '', 'period':body.period_id,'org':oid})
+    elif body.contract:
+        fail('Договор должен быть связан с действующим периодом',422)
+    db.execute(text("UPDATE dorm_booking.beds SET onec_change_rule=:rule,onec_valid_from=:start,onec_valid_to=:finish WHERE id=:bed AND organization_id=:org"),
+        {'rule':body.change_rule,'start':body.valid_from,'finish':body.valid_to,'bed':bed_id,'org':oid})
+    log(db,u,'ONEC_METADATA_UPDATED','beds',bed_id)
+    db.commit()
+    return {'ok':True}
 
 
 @app.post('/api/internal/onec/events/preview')
@@ -6546,6 +8521,147 @@ class AdminBookingAction(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=1000)
 
 
+def _lock_residence_identity(db, person):
+    # Same login lock as reserve and connector direct settlement; guest inserts
+    # already lock the same user row in validate_and_price_booking.
+    if person['role']=='STUDENT':
+        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
+                   {'org':str(person['organization_id']),'login':person['login'].lower()})
+    else:
+        db.execute(text('SELECT id FROM dorm_booking.users WHERE id=:uid FOR UPDATE'),
+                   {'uid':person['id']})
+
+
+CURRENT_RESIDENT_IDENTITY_SQL = """p.organization_id=:org AND
+    ((:student AND p.role='STUDENT' AND lower(p.login)=lower(:login))
+      OR (NOT :student AND p.id=:uid))"""
+CURRENT_RESIDENCE_SQL = """bp.status='ACTIVE'
+    AND bp.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date
+    AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+    AND (bp.period_type='EXISTING_OCCUPANCY'
+         OR (bp.period_type='BOOKING' AND bk.status='CONFIRMED' AND bk.actual_check_in_at IS NOT NULL))"""
+
+
+def _residence_identity_params(person):
+    return {'org':person['organization_id'],'student':person['role']=='STUDENT',
+            'login':person['login'],'uid':person['id']}
+
+
+def _complete_previous_residences(db, actor, person, exclude_booking_ids=()):
+    # This function is called only inside the successful new-arrival transaction.
+    # A direct settlement and every occupied row of an earlier hostel booking
+    # are closed by identity, not by room, application or student ticket.
+    previous=rows(db,f"""SELECT bp.id AS period_id,bp.bed_id,bp.organization_id,
+            bk.id AS booking_id,bk.quota_slot_period_id
+        FROM dorm_booking.bed_periods bp
+        LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+        JOIN dorm_booking.users p ON p.id=COALESCE(bp.existing_user_id,bk.person_user_id)
+        WHERE {CURRENT_RESIDENT_IDENTITY_SQL} AND {CURRENT_RESIDENCE_SQL}
+          AND (bk.id IS NULL OR NOT bk.id=ANY(CAST(:exclude AS bigint[])))
+        ORDER BY bp.id FOR UPDATE OF bp""",
+        **_residence_identity_params(person),exclude=list(exclude_booking_ids))
+    for old in previous:
+        db.execute(text("UPDATE dorm_booking.bed_periods SET onec_evicted_at=now() WHERE id=:id AND status='ACTIVE'"),
+                   {'id':old['period_id']})
+        if old['booking_id']:
+            if old['quota_slot_period_id']:
+                db.execute(text("UPDATE dorm_booking.quota_slot_periods SET onec_evicted_at=now() WHERE id=:id AND status='ACTIVE'"),
+                           {'id':old['quota_slot_period_id']})
+            if not scalar(db,"UPDATE dorm_booking.bookings SET status='COMPLETED' WHERE id=:id AND status='CONFIRMED' AND actual_check_in_at IS NOT NULL RETURNING id",id=old['booking_id']):
+                fail('Прежнее размещение изменилось. Обновите реестр и повторите заселение.',409)
+            if old['quota_slot_period_id']:
+                db.execute(text("UPDATE dorm_booking.quota_slot_periods SET status='COMPLETED' WHERE id=:id AND status='ACTIVE'"),
+                           {'id':old['quota_slot_period_id']})
+        db.execute(text("UPDATE dorm_booking.bed_periods SET status='COMPLETED' WHERE id=:id AND status='ACTIVE'"),
+                   {'id':old['period_id']})
+        log(db,actor if actor.get('organization_id')==old['organization_id'] else None,'ONEC_RELOCATION_RELEASED','beds',old['bed_id'],
+            details={'period_id':old['period_id'],'booking_id':old['booking_id']},org_id=old['organization_id'])
+    return len(previous)
+
+
+@app.get('/api/account/current-accommodations')
+def current_accommodations(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT','GUEST')
+    return rows(db,f"""SELECT bp.id AS period_id,bk.id AS booking_id,bk.bundle_id,
+        bu.id AS building_id,bu.name AS building_name,c.name AS category_name,
+        r.room_number,b.bed_number,
+        CASE WHEN bk.id IS NOT NULL THEN (bk.actual_check_in_at AT TIME ZONE org.timezone)::date
+             ELSE bp.check_in_date END AS check_in,
+        bp.check_out_date AS check_out,
+        CASE WHEN bk.id IS NOT NULL THEN bk.tariff_amount_snapshot
+             ELSE COALESCE(bp.onec_tariff_amount_snapshot,t.amount) END AS tariff_amount,
+        CASE WHEN bk.id IS NOT NULL THEN bk.tariff_unit_snapshot
+             ELSE COALESCE(bp.onec_tariff_unit_snapshot,t.billing_unit) END AS tariff_unit
+        FROM dorm_booking.bed_periods bp
+        LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+        JOIN dorm_booking.users p ON p.id=COALESCE(bp.existing_user_id,bk.person_user_id)
+        JOIN dorm_booking.beds b ON b.id=bp.bed_id
+        JOIN dorm_booking.rooms r ON r.id=b.room_id
+        JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+        JOIN dorm_booking.organizations org ON org.id=bp.organization_id
+        LEFT JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id
+        LEFT JOIN dorm_booking.tariffs t ON bk.id IS NULL
+          AND bp.onec_tariff_amount_snapshot IS NULL
+          AND t.id=dorm_booking.assigned_tariff_id('EXACT_BED',b.id,b.organization_id,
+          r.building_id,r.comfort_category_id,CAST(r.capacity AS smallint),
+          CAST(CASE WHEN p.role='GUEST' THEN 'GUEST' ELSE p.education_basis END AS varchar),
+          p.citizenship_category,bp.check_in_date)
+        WHERE {CURRENT_RESIDENT_IDENTITY_SQL} AND {CURRENT_RESIDENCE_SQL}
+        ORDER BY bu.id,r.room_number,b.bed_number,bp.id""",**_residence_identity_params(u))
+
+
+def admin_record_arrival(db, u, bid, background_tasks):
+    oid=org_admin(u)
+    head=row(db,"""SELECT bk.id,bk.bundle_id,g.kind,p.id AS person_id,p.organization_id AS home_org_id,p.login,p.role
+        FROM dorm_booking.bookings bk
+        JOIN dorm_booking.users p ON p.id=bk.person_user_id
+        LEFT JOIN dorm_booking.booking_bundles g ON g.id=bk.bundle_id
+        WHERE bk.id=:id AND bk.management_organization_id=:org""",id=bid,org=oid)
+    if not head: fail('Заявка не найдена',404)
+    try:
+        person={'id':head['person_id'],'organization_id':head['home_org_id'],'login':head['login'],'role':head['role']}
+        _lock_residence_identity(db,person)
+        if head['bundle_id']:
+            scalar(db,'SELECT id FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE',id=head['bundle_id'])
+        items=rows(db,"""SELECT bk.id,bk.organization_id,bk.booking_mode,bk.bundle_id,bk.status,
+            bk.actual_check_in_at,bp.bed_id,qs.pool_id,bp.status AS period_status,bp.check_in_date,bp.check_out_date,
+            (now() AT TIME ZONE o.timezone)::date AS today
+            FROM dorm_booking.bookings bk JOIN dorm_booking.organizations o ON o.id=bk.organization_id
+            LEFT JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+            LEFT JOIN dorm_booking.quota_slot_periods qp ON qp.id=bk.quota_slot_period_id
+            LEFT JOIN dorm_booking.quota_slots qs ON qs.id=qp.slot_id
+            WHERE bk.management_organization_id=:org AND
+              (bk.id=:id OR (:whole AND bk.bundle_id=:bundle))
+            ORDER BY bk.id FOR UPDATE OF bk""",org=oid,id=bid,whole=head['kind']=='HOSTEL_MULTI',bundle=head['bundle_id'])
+        if not items or any(i['status']!='CONFIRMED' or i['actual_check_in_at'] is not None
+                or not i['bed_id'] or i['period_status']!='ACTIVE'
+                or not i['check_in_date']<=i['today']<i['check_out_date'] for i in items):
+            fail('Заселение доступно только для действующей подтверждённой брони в пределах срока проживания',409)
+        before={i['id']:(_onec_bed_registry_row(db,i['organization_id'],i['bed_id']) or {}).get('occupancy_status') for i in items}
+        relocated=_complete_previous_residences(db,u,person,[i['id'] for i in items])
+        for i in items:
+            db.execute(text("UPDATE dorm_booking.bookings SET actual_check_in_at=now(),actual_check_in_by=:actor WHERE id=:id"),{'actor':u['id'],'id':i['id']})
+        events=[]
+        for i in items:
+            after=_onec_bed_registry_row(db,i['organization_id'],i['bed_id']) or {}
+            event={'event_id':str(uuid.uuid4()),'organization_id':int(i['organization_id']),
+                'source_method':'POST','source_path':f'/api/admin/bookings/{bid}/arrive','source_status_code':200,
+                'event_type':'BOOKING_ARRIVED','booking_id':int(i['id']),'booking_mode':i['booking_mode'],
+                'bundle_id':i['bundle_id'],'bed_id':int(i['bed_id']),'pool_id':i.get('pool_id'),
+                'previous_occupancy_status':before[i['id']] or 'RESERVED','occupancy_status':after.get('occupancy_status') or 'OCCUPIED',
+                'check_in_date':str(i['check_in_date']),'check_out_date':str(i['check_out_date']),
+                'summary':f'Заселение: заявка №{i["id"]} · место {i["bed_id"]}'}
+            _store_onec_system_event(db,event);events.append(event)
+            log(db,u,'BOOKING_ARRIVED','bookings',i['id'])
+        db.commit()
+        for event in events: _schedule_onec_system_event(background_tasks,event)
+        return {'ok':True,'relocated_count':relocated}
+    except HTTPException:
+        db.rollback();raise
+    except SQLAlchemyError as exc:
+        db.rollback();raise wrap_db_error(exc)
+
+
 @app.post('/api/admin/bookings/{bid}/{action}')
 def admin_booking_action(bid: int, action: str,
                          body: AdminBookingAction,
@@ -6553,38 +8669,79 @@ def admin_booking_action(bid: int, action: str,
                          db: Session = Depends(db_session),
                          u: dict = Depends(current_user)):
     oid=org_admin(u)
-    bk=row(db,'SELECT id,organization_id FROM dorm_booking.bookings WHERE id=:id',id=bid)
-    if not bk or bk['organization_id']!=oid:
+    bk=row(db,'SELECT id,organization_id,management_organization_id FROM dorm_booking.bookings WHERE id=:id',id=bid)
+    if not bk or bk['management_organization_id']!=oid:
         fail('Заявка не найдена',404)
+    if action=='arrive':
+        return admin_record_arrival(db,u,bid,background_tasks)
     names={'confirm':'confirm_booking_admin','cancel':'cancel_booking_by_admin','no_show':'mark_booking_no_show'}
     if action not in names:
         fail('Неизвестное действие')
     reason = (body.reason or '').strip()
     if action == 'cancel' and not reason:
         fail('Укажите причину отмены', 422)
-    booking_context = _onec_booking_context(db, bid, oid)
+    bundle_id=scalar(db,'SELECT bundle_id FROM dorm_booking.bookings WHERE id=:id',id=bid)
+    if bundle_id:
+        if action=='confirm':
+            try:
+                scalar(db,'SELECT id FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE',id=bundle_id)
+                before=bundle_event_snapshot(db,bundle_id)
+                if not scalar(db,'SELECT dorm_booking.confirm_booking_bundle_admin(:id,:actor)',id=bundle_id,actor=u['id']):
+                    fail('Заявка не ожидает подтверждения администратора или больше недоступна',409)
+                log(db,u,'BOOKING_BUNDLE_ADMIN_CONFIRM','booking_bundles',bundle_id)
+                events=bundle_events(db,bundle_id,before,f'/api/admin/bookings/{bid}/confirm')
+                db.commit()
+                for event in events: _schedule_onec_system_event(background_tasks,event)
+                return {'ok':True}
+            except HTTPException:
+                db.rollback();raise
+            except SQLAlchemyError as e:
+                db.rollback();raise wrap_db_error(e)
+        if action=='cancel':
+            try:
+                scalar(db,'SELECT id FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE',id=bundle_id)
+                before=bundle_event_snapshot(db,bundle_id)
+                if not scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED',:reason,:actor)",id=bundle_id,reason=reason,actor=u['id']): fail('Заявка уже закрыта',409)
+                log(db,u,'BOOKING_BUNDLE_ADMIN_CANCEL','booking_bundles',bundle_id,reason)
+                events=bundle_events(db,bundle_id,before,f'/api/admin/bookings/{bid}/cancel',admin_cancel=True)
+                db.commit()
+                for event in events: _schedule_onec_system_event(background_tasks,event)
+                return {'ok':True}
+            except SQLAlchemyError as e:
+                db.rollback();raise wrap_db_error(e)
+        # Lock parent before taking child locks; no-show follows the normal DB trigger.
+        scalar(db,'SELECT id FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE',id=bundle_id)
+        bundle_before=bundle_event_snapshot(db,bundle_id)
+    physical_org=bk['organization_id']
+    booking_context = _onec_booking_context(db, bid, physical_org)
     if not booking_context:
         fail('Заявка не найдена',404)
     bed_id = int(booking_context['bed_id']) if booking_context.get('bed_id') else None
     pool_id = int(booking_context['pool_id']) if booking_context.get('pool_id') else None
     previous_bed_status = None
     if bed_id:
-        before = _onec_bed_registry_row(db, oid, bed_id)
+        before = _onec_bed_registry_row(db, physical_org, bed_id)
         previous_bed_status = before.get('occupancy_status') if before else None
     try:
         scalar(db, f'SELECT dorm_booking.{names[action]}(:id,:actor)', id=bid, actor=u['id'])
+        if bundle_id and action=='no_show':
+            log(db,u,'BOOKING_NO_SHOW','bookings',bid)
+            events=bundle_events(db,bundle_id,bundle_before,f'/api/admin/bookings/{bid}/no_show')
+            db.commit()
+            for event in events: _schedule_onec_system_event(background_tasks,event)
+            return {'ok':True}
         if action == 'cancel':
             # Existing DDL function sets CANCELLED and releases the reserved bed.
             # The author and reason distinguish an administrative cancellation.
             db.execute(text('''UPDATE dorm_booking.bookings
                 SET cancel_reason=:reason, cancelled_by_user_id=:actor
                 WHERE id=:id AND organization_id=:org AND status='CANCELLED' '''),
-                {'reason': reason, 'actor': u['id'], 'id': bid, 'org': oid})
+                {'reason': reason, 'actor': u['id'], 'id': bid, 'org': physical_org})
         log(db,u,'BOOKING_'+action.upper(),'bookings',bid,reason or action)
-        after = _onec_bed_registry_row(db, oid, bed_id) if bed_id else None
+        after = _onec_bed_registry_row(db, physical_org, bed_id) if bed_id else None
         event_type = {'confirm':'BOOKING_CONFIRMED','cancel':'BOOKING_ADMIN_CANCELLED','no_show':'BOOKING_NO_SHOW'}[action]
         event = {
-            'event_id': str(uuid.uuid4()), 'organization_id': int(oid),
+            'event_id': str(uuid.uuid4()), 'organization_id': int(physical_org),
             'source_method': 'POST', 'source_path': f'/api/admin/bookings/{bid}/{action}', 'source_status_code': 200,
             'event_type': event_type, 'booking_id': int(bid), 'booking_mode': booking_context['booking_mode'],
             'bed_id': bed_id, 'pool_id': pool_id,
@@ -6592,7 +8749,7 @@ def admin_booking_action(bid: int, action: str,
             'occupancy_status': (after.get('occupancy_status') if after else ('SLOT_RESERVED' if pool_id and action == 'confirm' else 'SLOT_FREE' if pool_id else None)),
             'check_in_date': str(booking_context['check_in_date'])[:10] if booking_context.get('check_in_date') else None,
             'check_out_date': str(booking_context['check_out_date'])[:10] if booking_context.get('check_out_date') else None,
-            'summary': f'Администратор: {action} заявки №{bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
+            'summary': f'Администратор: {action} заявки №{booking_context.get("application_number") or bid}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
         }
         _store_onec_system_event(db, event)
         db.commit()
@@ -6965,17 +9122,15 @@ def normalize_violations(first, second, reason, *, required=False):
 
 
 def student_restrictions(db, organization_id, login=None):
-    # A NONE on ANY live ticket is a login-wide prohibition, including partners.
-    # No invented reasons for legacy NONE records; keep them prohibited until reviewed.
-    found = rows(db, """SELECT DISTINCT lower(blocked.login) AS login_key,
-        COALESCE(v.violation_1,0) AS violation_1, COALESCE(v.violation_2,0) AS violation_2,
-        v.reason AS violation_reason
+    # A NONE on any live ticket blocks the home university for this login.
+    # Reasons now live on users; each ticket carries the same login-wide values.
+    found = rows(db, """SELECT DISTINCT ON (lower(blocked.login)) lower(blocked.login) AS login_key,
+        blocked.violation_1, blocked.violation_2, blocked.violation_reason
         FROM dorm_booking.users blocked
-        LEFT JOIN dorm_booking.student_settlement_violations v
-          ON v.organization_id=blocked.organization_id AND v.login_key=lower(blocked.login)
         WHERE blocked.organization_id=:org AND blocked.role='STUDENT' AND blocked.deleted_at IS NULL
           AND blocked.allowed_dormitory_group='NONE'
-          AND (CAST(:login AS text) IS NULL OR lower(blocked.login)=lower(:login))""", org=organization_id, login=login)
+          AND (CAST(:login AS text) IS NULL OR lower(blocked.login)=lower(:login))
+        ORDER BY lower(blocked.login), (blocked.violation_reason IS NULL), blocked.id""", org=organization_id, login=login)
     return {r['login_key']: {'settlement_blocked': True, 'violation_1': int(r.get('violation_1') or 0),
             'violation_2': int(r.get('violation_2') or 0), 'violation_reason': r.get('violation_reason') or '',
             'message': (('Прочее: ' if not (r.get('violation_1') or r.get('violation_2')) and not str(r.get('violation_reason') or '').casefold().startswith('прочее:') else '') + r['violation_reason']) if r.get('violation_reason') else LEGACY_VIOLATION_REASON}
@@ -6983,43 +9138,39 @@ def student_restrictions(db, organization_id, login=None):
 
 
 def student_restriction(db, user):
-    """Return a settlement restriction only while the organization's placement policy is enabled.
-
-    The stored NONE assignment and its reason are intentionally retained when the
-    setting is switched off, but they must not affect the legacy booking flow,
-    catalog visibility, student profile, or partner/home inventory permissions.
-    """
     if not user or user.get('role') != 'STUDENT' or not user.get('organization_id') or not user.get('login'):
-        return {}
-    if not student_dormitory_assignment_required(db, int(user['organization_id'])):
         return {}
     return student_restrictions(db, user['organization_id'], user['login']).get(str(user['login']).lower(), {})
 
 
 def apply_student_violations(db, org, login, values=None):
     # All callers already hold the same per-login transaction advisory lock.
-    # Reasons are one record for the whole login, not copies on student tickets.
+    # Persist identical values on every non-deleted ticket of this login/tenant.
     blocked = scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.users
         WHERE organization_id=:org AND lower(login)=lower(:login) AND role='STUDENT'
           AND deleted_at IS NULL AND allowed_dormitory_group='NONE')""", org=org, login=login)
     if not blocked:
-        db.execute(text("DELETE FROM dorm_booking.student_settlement_violations WHERE organization_id=:org AND login_key=lower(:login)"), {'org':org,'login':login})
+        db.execute(text("""UPDATE dorm_booking.users
+            SET violation_1=0, violation_2=0, violation_reason=NULL
+            WHERE organization_id=:org AND lower(login)=lower(:login) AND role='STUDENT'
+              AND deleted_at IS NULL
+              AND (violation_1<>0 OR violation_2<>0 OR violation_reason IS NOT NULL)"""), {'org':org,'login':login})
     elif values is not None and values[2]:
         try:
             a,b,reason=normalize_violations(*values, required=True)
         except ValueError as exc:
             fail(str(exc),422)
-        db.execute(text("""INSERT INTO dorm_booking.student_settlement_violations(organization_id,login_key,violation_1,violation_2,reason)
-            VALUES(:org,lower(:login),:a,:b,:reason) ON CONFLICT(organization_id,login_key)
-            DO UPDATE SET violation_1=EXCLUDED.violation_1,violation_2=EXCLUDED.violation_2,reason=EXCLUDED.reason,updated_at=now()"""),
+        db.execute(text("""UPDATE dorm_booking.users
+            SET violation_1=:a, violation_2=:b, violation_reason=:reason
+            WHERE organization_id=:org AND lower(login)=lower(:login) AND role='STUDENT'
+              AND deleted_at IS NULL
+              AND (violation_1 IS DISTINCT FROM :a OR violation_2 IS DISTINCT FROM :b
+                   OR violation_reason IS DISTINCT FROM :reason)"""),
             {'org':org,'login':login,'a':a,'b':b,'reason':reason})
 
 
 def enrich_student_violations(db, users, org):
-    # Keep the stored assignments for a future re-enable, but do not expose them
-    # as active restrictions or let them reveal stale reasons while the feature is off.
-    enabled = student_dormitory_assignment_required(db, int(org))
-    restrictions = student_restrictions(db, org) if enabled else {}
+    restrictions = student_restrictions(db, org)
     for user in users:
         if user.get('role') == 'STUDENT':
             user.update(restrictions.get(str(user['login']).lower(), {'settlement_blocked':False,'violation_1':0,'violation_2':0,'violation_reason':''}))
@@ -7029,13 +9180,15 @@ def enrich_student_violations(db, users, org):
 def require_student_booking_permission(db, user, *, lock=False):
     if user.get('role') != 'STUDENT':
         return
+    if not user.get('login') and not str(user.get('student_ticket_number') or '').strip():
+        return
     if lock:
         db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
                    {'org':str(user['organization_id']),'login':str(user['login']).lower()})
-    # Settlement restrictions are target-building scoped and are checked by
-    # enforce_student_settlement_eligibility after the offer's host is resolved.
-    if not str(user.get('student_ticket_number') or '').strip() or user.get('selected_student_card') is False:
-        fail('Выберите номер студенческого билета в личном кабинете.', 409)
+    # The login is the booking identity: every non-deleted ticket is treated as active.
+    cards = student_login_cards(db, user)
+    if not any(str(card.get('student_ticket_number') or '').strip() for card in cards):
+        fail('Для этого логина не найден студенческий билет. Обратитесь к администратору организации.', 409)
 
 
 def student_dormitory_assignment_required(db: Session, organization_id: int, rules: Optional[dict] = None) -> bool:
@@ -7059,10 +9212,11 @@ def _as_date(value):
 
 
 def validate_student_settlement_fields(group, start_date, end_date, until_study_end, study_end_date=None):
-    """Validate the controlled student settlement groups and approved academic-year periods.
+    """Validate student settlement groups and their exact calendar end dates.
 
-    NULL group means not processed; NONE is an explicit prohibition. An open-ended
-    end date is represented by until_study_end and requires a known study end date.
+    NULL group means not processed; NONE is an explicit prohibition. When
+    until_study_end is selected, settlement_end_date is persisted as the exact
+    study_end_date (without adding a day).
     """
     group = (group or '').strip() or None
     if group is not None and group not in SETTLEMENT_GROUP_CATEGORIES:
@@ -7074,10 +9228,13 @@ def validate_student_settlement_fields(group, start_date, end_date, until_study_
     if until_study_end:
         if not start_date:
             raise ValueError('Для периода «до окончания срока обучения» укажите дату начала поселения.')
-        if end_date:
-            raise ValueError('Для периода «до окончания срока обучения» очистите дату окончания поселения.')
         if not study_end_date:
             raise ValueError('Нельзя выбрать «до окончания срока обучения»: у студента не заполнена дата окончания обучения.')
+        # Keep the actual study end date in settlement_end_date. The flag is
+        # retained for display/compatibility, but the date column is populated.
+        end_date = study_end_date
+        if end_date < start_date:
+            raise ValueError('Дата окончания обучения не может быть раньше даты начала поселения.')
     elif start_date or end_date:
         if not start_date or not end_date:
             raise ValueError('Укажите обе даты поселения или выберите «до окончания срока обучения».')
@@ -7109,13 +9266,11 @@ def student_settlement_period_allowed(policy: dict, start: Optional[date], finis
         return True
     if not policy.get('categories') or not policy.get('start_date') or not policy.get('end_date') or not start or not finish:
         return False
-    return start >= policy['start_date'] and finish <= policy['end_date'] + timedelta(days=1) and finish > start
+    return start >= policy['start_date'] and finish <= policy['end_date'] and finish > start
 
 
 def student_card_building_permission(card: dict, building: dict, policy: dict, today: date) -> tuple[bool, str]:
-    if card.get('status') != 'ACTIVE':
-        return False, 'Студенческий билет неактивен'
-    if card.get('study_status') != 'STUDYING':
+    if card.get('study_status', 'STUDYING') != 'STUDYING':
         return False, 'Студент не обучается по этому билету'
     if card.get('education_basis') not in ('BUDGET', 'PAID') or card.get('gender') not in ('MALE','FEMALE') or card.get('citizenship_category') not in ('RUSSIAN','FOREIGN'):
         return False, 'Не заполнены обязательные характеристики билета'
@@ -7139,6 +9294,236 @@ def student_card_building_permission(card: dict, building: dict, policy: dict, t
     return True, 'Общежитие назначено на указанный период'
 
 
+STUDENT_LOGIN_CARDS_SQL = """SELECT id,organization_id,role,student_ticket_number,education_basis,
+    study_status,gender,citizenship_category,study_end_date,allowed_dormitory_group,
+    settlement_start_date,settlement_end_date,settlement_until_study_end
+    FROM dorm_booking.users WHERE organization_id=:org AND lower(login)=lower(:login)
+      AND role='STUDENT' AND deleted_at IS NULL ORDER BY id"""
+
+def student_login_cards(db: Session, user: dict) -> list[dict]:
+    """Return every ticket profile belonging to the authenticated student login."""
+    if not user or user.get('role') != 'STUDENT':
+        return []
+    cached = user.get('_student_login_cards')
+    if isinstance(cached, list):
+        return cached
+    # Non-Session test doubles and legacy helper callers only carry one profile.
+    if not isinstance(db, Session) or not user.get('login'):
+        return [dict(user)]
+    cards = rows(db, STUDENT_LOGIN_CARDS_SQL, org=user['organization_id'], login=user['login'])
+    cards = [card for card in cards if card.get('id') is not None and card.get('role') == 'STUDENT']
+    if not cards:
+        cards = [dict(user)]
+    if isinstance(user, dict):
+        user['_student_login_cards'] = cards
+    return cards
+
+def student_card_profile_eligible(card: dict) -> bool:
+    """Basic profile checks shared by all booking paths."""
+    return bool(
+        card.get('study_status', 'STUDYING') == 'STUDYING'
+        and card.get('education_basis') in ('BUDGET', 'PAID')
+        and ('gender' not in card or card.get('gender') in ('MALE', 'FEMALE'))
+        and ('citizenship_category' not in card or card.get('citizenship_category') in ('RUSSIAN', 'FOREIGN'))
+        and ('student_ticket_number' not in card or str(card.get('student_ticket_number') or '').strip())
+    )
+
+def student_booking_today(db) -> date:
+    try:
+        return clock_date(db)
+    except AttributeError:
+        # Lightweight test doubles have no SQL execution API.
+        return date.today()
+
+
+def booking_start_window(today: date, rules: Optional[dict]) -> tuple[date, date]:
+    """Return the inclusive arrival window configured by the organization."""
+    rules = rules or {}
+    min_days = int(rules.get('start_min_days') if rules.get('start_min_days') is not None else 1)
+    max_days = int(rules.get('start_max_days') if rules.get('start_max_days') is not None else 7)
+    return today + timedelta(days=min_days), today + timedelta(days=max_days)
+
+
+def student_card_booking_period(db: Session, card: dict, check_in: date, *,
+                                host_org_id: Optional[int] = None,
+                                rules: Optional[dict] = None,
+                                policy: Optional[dict] = None) -> Optional[tuple[date, str, dict]]:
+    """Compute one ticket's valid stay window, including its assigned home period."""
+    if not student_card_profile_eligible(card):
+        return None
+    rule_org = host_org_id or card['organization_id']
+    rules = rules or row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+        budget_requires_study_end,require_student_dormitory_assignment
+        FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=rule_org)
+    if not rules:
+        return None
+    policy = policy if policy is not None else (
+        student_settlement_policy(db, card, rules=rules) if not host_org_id else {'enabled': False})
+    today = student_booking_today(db)
+    if policy.get('enabled'):
+        if (not policy.get('categories') or not policy.get('start_date') or not policy.get('end_date')
+                or check_in < policy['start_date'] or policy['end_date'] < today):
+            return None
+    selection = 'FIXED_DATES'
+    if card.get('education_basis') == 'BUDGET':
+        study_end = _as_date(card.get('study_end_date'))
+        if not study_end:
+            fixed_assignment = bool(policy.get('enabled') and policy.get('categories')
+                and policy.get('start_date') and policy.get('end_date') and not policy.get('until_study_end'))
+            budget_end_required = rules.get('budget_requires_study_end')
+            if budget_end_required is None:
+                budget_end_required = budget_study_end_required(db, int(card['organization_id']))
+            if not fixed_assignment or bool(budget_end_required):
+                return None
+            finish = policy['end_date']
+        else:
+            finish, selection = study_end, 'STUDY_END'
+    elif card.get('education_basis') == 'PAID':
+        months = int(rules.get('paid_max_months') or 0)
+        if months <= 0:
+            return None
+        finish = add_calendar_months(check_in, months)
+    else:
+        return None
+    if policy.get('enabled'):
+        previous_finish = finish
+        finish = min(finish, policy['end_date'])
+        if policy.get('until_study_end') and finish == policy['end_date']:
+            selection = 'STUDY_END'
+        elif finish < previous_finish:
+            selection = 'FIXED_DATES'
+    if finish <= check_in:
+        return None
+    return finish, selection, policy
+
+def student_login_booking_candidates(db: Session, user: dict, check_in: date, *,
+                                     host_org_id: Optional[int] = None,
+                                     building_id: Optional[int] = None) -> list[dict]:
+    """Eligible card profiles ordered by longest stay for a target building."""
+    cards = student_login_cards(db, user)
+    building = None
+    if building_id is not None:
+        building = row(db, """SELECT id,organization_id,settlement_category,gender_policy
+            FROM dorm_booking.buildings WHERE id=:id""", id=building_id)
+        if not building:
+            return []
+        if int(building['organization_id']) != int(user['organization_id']) and not host_org_id:
+            if not scalar(db, 'SELECT dorm_booking.partner_can_book(:org,:host)',
+                          org=user['organization_id'],host=building['organization_id']):
+                return []
+    rule_org = host_org_id or user['organization_id']
+    rules = row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+        budget_requires_study_end,require_student_dormitory_assignment
+        FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=rule_org)
+    if not rules:
+        return []
+    today = student_booking_today(db)
+    earliest_start, latest_start = booking_start_window(today, rules)
+    if not earliest_start <= check_in <= latest_start:
+        return []
+    candidates = []
+    for card in cards:
+        policy = student_settlement_policy(db, card, rules=rules) if not host_org_id else {'enabled': False}
+        if building is not None:
+            allowed, _reason = student_card_building_permission(card, building, policy, student_booking_today(db))
+            if not allowed:
+                continue
+        period = student_card_booking_period(db, card, check_in, host_org_id=host_org_id,
+                                             rules=rules, policy=policy)
+        if not period:
+            continue
+        finish, selection, policy = period
+        candidates.append({'card': card, 'start': check_in, 'finish': finish, 'selection': selection,
+                           'policy': policy, 'rules': rules})
+    candidates.sort(key=lambda item: (item['finish'], -int(item['card'].get('id') or 0)), reverse=True)
+    return candidates
+
+def student_login_catalog_candidates(db: Session, user: dict, earliest_start: date, *,
+                                     building_id: Optional[int] = None,
+                                     host_org_id: Optional[int] = None) -> list[dict]:
+    """For a default search, resolve each ticket from its own earliest start date."""
+    cards = student_login_cards(db,user)
+    building = None
+    if building_id is not None:
+        building = row(db, """SELECT id,organization_id,settlement_category,gender_policy
+            FROM dorm_booking.buildings WHERE id=:id""",id=building_id)
+        if not building:
+            return []
+        if int(building['organization_id']) != int(user['organization_id']) and not host_org_id:
+            if not scalar(db,'SELECT dorm_booking.partner_can_book(:org,:host)',
+                          org=user['organization_id'],host=building['organization_id']):
+                return []
+    rule_org = host_org_id or user['organization_id']
+    rules = row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+        budget_requires_study_end,require_student_dormitory_assignment
+        FROM dorm_booking.booking_rules WHERE organization_id=:org""",org=rule_org)
+    if not rules:
+        return []
+    today = student_booking_today(db)
+    candidates = []
+    for card in cards:
+        policy = student_settlement_policy(db,card,rules=rules) if not host_org_id else {'enabled':False}
+        card_start = earliest_start
+        if policy.get('enabled'):
+            if not policy.get('categories') or not policy.get('start_date'):
+                continue
+            card_start = max(card_start,policy['start_date'])
+        earliest_start, latest_start = booking_start_window(today, rules)
+        if not earliest_start <= card_start <= latest_start:
+            continue
+        if building is not None:
+            allowed,_reason = student_card_building_permission(card,building,policy,today)
+            if not allowed:
+                continue
+        period = student_card_booking_period(db,card,card_start,host_org_id=host_org_id,
+                                             rules=rules,policy=policy)
+        if not period:
+            continue
+        finish,selection,policy = period
+        candidates.append({'card':card,'start':card_start,'finish':finish,'selection':selection,
+                           'policy':policy,'rules':rules})
+    candidates.sort(key=lambda item:(item['finish'],-int(item['card'].get('id') or 0)),reverse=True)
+    return candidates
+
+def student_offer_booking_context(db: Session, user: dict, mode: str, offer_id: int,
+                                  building_id: int, check_in: date,
+                                  host_org_id: Optional[int] = None) -> tuple[dict, date, str, int, dict]:
+    """Pick the longest-period ticket that can actually use this offer's tariff."""
+    if mode == 'EXACT_BED':
+        offer = row(db, """SELECT b.organization_id,r.building_id,r.comfort_category_id,r.capacity,b.tariff_id
+            FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+            WHERE b.id=:id AND b.status='ACTIVE'""", id=offer_id)
+    elif mode == 'QUOTA':
+        offer = row(db, """SELECT organization_id,building_id,comfort_category_id,room_capacity AS capacity
+            FROM dorm_booking.quota_pools WHERE id=:id AND status='ACTIVE'""", id=offer_id)
+    else:
+        fail('Неизвестный режим бронирования')
+    if not offer:
+        fail('Предложение не найдено', 404)
+    if not isinstance(db, Session):
+        finish,selection=booking_period_for_person(db,user,check_in,None,host_org_id=host_org_id)
+        card=user
+        tariff_id=scalar(db, """SELECT dorm_booking.assigned_tariff_id(
+            :mode,:item,:org,:building,:comfort,CAST(:capacity AS smallint),:occupant,:citizenship,:start)""",
+            mode=mode,item=offer_id,org=offer['organization_id'],building=offer['building_id'],
+            comfort=offer['comfort_category_id'],capacity=offer['capacity'],
+            occupant=card['education_basis'],citizenship=card['citizenship_category'],start=check_in)
+        if tariff_id is None: fail('Для выбранного варианта не найден подходящий тариф',409)
+        return card,finish,selection,int(tariff_id),offer
+    candidates = student_login_booking_candidates(db, user, check_in,
+        host_org_id=host_org_id, building_id=building_id)
+    for candidate in candidates:
+        card = candidate['card']
+        tariff_id = scalar(db, """SELECT dorm_booking.assigned_tariff_id(
+            :mode,:item,:org,:building,:comfort,CAST(:capacity AS smallint),:occupant,:citizenship,:start)""",
+            mode=mode,item=offer_id,org=offer['organization_id'],building=offer['building_id'],
+            comfort=offer['comfort_category_id'],capacity=offer['capacity'],
+            occupant=card['education_basis'],citizenship=card['citizenship_category'],start=check_in)
+        if tariff_id is not None:
+            return card, candidate['finish'], candidate['selection'], int(tariff_id), offer
+    fail('Ни один из активных студенческих билетов не даёт доступ к этому варианту проживания и подходящему тарифу.', 409)
+
+
 @app.get('/api/account/student-card/placement-matrix')
 def student_card_placement_matrix(db: Session=Depends(db_session), u: dict=Depends(current_user)):
     roles(u, 'STUDENT')
@@ -7153,7 +9538,7 @@ def student_card_placement_matrix(db: Session=Depends(db_session), u: dict=Depen
         COALESCE(NULLIF(o.short_name,''),o.name) AS organization_name
         FROM dorm_booking.buildings b JOIN dorm_booking.organizations o ON o.id=b.organization_id
         WHERE b.status='ACTIVE' AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL
-          AND (b.organization_id=:org OR dorm_booking.partner_can_book(:org,b.organization_id))
+          AND (b.organization_id=:org OR dorm_booking.building_can_book(:org,b.id))
         ORDER BY (b.organization_id<>:org),o.short_name,b.name,b.id""",org=org)
     today = clock_date(db)
     restriction = student_restriction(db, u)
@@ -7182,7 +9567,7 @@ def partner_host_id(db: Session, user: Optional[dict], building_id: int) -> Opti
         return None
     return scalar(db, """SELECT b.organization_id FROM dorm_booking.buildings b
         WHERE b.id=:id AND b.organization_id<>:org
-          AND dorm_booking.partner_can_book(:org,b.organization_id)""",
+          AND dorm_booking.building_can_book(:org,b.id)""",
         id=building_id, org=user['organization_id'])
 
 
@@ -7192,28 +9577,23 @@ def is_partner_building(db: Session, user: Optional[dict], building_id: int) -> 
 
 def enforce_student_settlement_eligibility(db: Session, user: dict, building_id: int,
                                             start: Optional[date] = None, finish: Optional[date] = None):
-    # Partner buildings are outside the student's home-university restriction.
-    # Their availability is controlled by partner_can_book and the host's own rules.
+    """Allow the building when at least one active ticket grants access."""
     if is_partner_building(db, user, building_id):
         return {'enabled': False, 'partner_rules': True}
-    # Both NONE and the violation reason are part of the optional placement policy.
-    # With the checkbox disabled, preserve the original unrestricted home booking flow.
-    if not student_dormitory_assignment_required(db, int(user['organization_id'])):
-        return {'enabled': False, 'categories': (), 'partner_rules': False}
     restriction = student_restriction(db, user)
     if restriction:
         fail('Бронирование в общежитиях вашей организации запрещено: ' + restriction['message'],403)
-    policy = student_settlement_policy(db, user)
-    if not policy.get('enabled'):
-        return policy
-    building = row(db, 'SELECT settlement_category FROM dorm_booking.buildings WHERE id=:id', id=building_id)
-    if not policy.get('categories'):
-        fail('Доступные общежития для этого студента ещё не назначены или поселение запрещено. Обратитесь к администратору организации.', 409)
-    if not building or building.get('settlement_category') not in policy['categories']:
-        fail('Это общежитие не входит в перечень доступных для вашего студенческого билета.', 403)
-    if start is not None and finish is not None and not student_settlement_period_allowed(policy, start, finish):
-        fail('Выбранные даты не входят в назначенный период поселения. Обратитесь к администратору организации.', 409)
-    return policy
+    rules = row(db, """SELECT start_min_days FROM dorm_booking.booking_rules WHERE organization_id=:org""",
+                org=user['organization_id']) or {'start_min_days': 1}
+    min_days = int(rules.get('start_min_days') if rules.get('start_min_days') is not None else 1)
+    check_in = start or (student_booking_today(db) + timedelta(days=min_days))
+    candidates = (student_login_catalog_candidates(db,user,check_in,building_id=building_id)
+                  if start is None else
+                  student_login_booking_candidates(db,user,check_in,building_id=building_id))
+    eligible = [item for item in candidates if finish is None or item['finish'] >= finish]
+    if not eligible:
+        fail('Ни один из активных студенческих билетов не разрешает это общежитие на выбранный период.', 403)
+    return max(eligible, key=lambda item: item['finish'])['policy']
 
 
 def validate_student_details(benefit, ticket):
@@ -7231,6 +9611,8 @@ class NewStudentIn(BaseModel):
     last_name: str = Field(min_length=1, max_length=150)
     first_name: str = Field(min_length=1, max_length=150)
     middle_name: Optional[str] = None
+    email: Optional[str] = Field(default=None,max_length=320)
+    phone: Optional[str] = Field(default=None,max_length=32)
     password: str = Field(min_length=12, max_length=128)
     gender: str
     citizenship_category: str
@@ -7312,7 +9694,7 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
         db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),
                    {'org': str(oid), 'login': login.casefold()})
         existing = rows(db, '''SELECT id,login,role,password_hash,last_name,first_name,middle_name,
-            gender,citizenship_category,student_ticket_number,status,deleted_at
+            gender,citizenship_category,student_ticket_number,status,deleted_at,email,phone
             FROM dorm_booking.users WHERE organization_id=:org AND lower(login)=lower(:login)
             ORDER BY id FOR UPDATE''', org=oid, login=login)
         if existing and (body.role != 'STUDENT' or any(item['role'] != 'STUDENT' for item in existing)):
@@ -7320,7 +9702,14 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
         if any(item.get('deleted_at') for item in existing):
             fail('Этот логин принадлежит удалённой учётной записи. Используйте другой логин.', 409)
 
+        contact_email=(body.email or '').strip() or None
+        contact_phone=(body.phone or '').strip() or None
         if existing:
+            for field,value in (('email',contact_email),('phone',contact_phone)):
+                if value is not None and value != existing[0].get(field):
+                    fail('Контактные данные общего логина изменяйте через редактирование пользователя.',422)
+            contact_email=existing[0].get('email')
+            contact_phone=existing[0].get('phone')
             identity = (body.last_name.strip().casefold(), body.first_name.strip().casefold(),
                         (body.middle_name or '').strip().casefold(), body.gender, body.citizenship_category)
             existing_identity = {(str(item.get('last_name') or '').strip().casefold(),
@@ -7333,8 +9722,8 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
                 fail('Для дополнительного студенческого билета используйте пароль существующего логина.', 422)
             if not ticket:
                 fail('Для дополнительной строки этого логина укажите номер студенческого билета.', 422)
-            if not any(item['status'] in ('ACTIVE', 'PENDING') for item in existing):
-                fail('Все записи этого логина заблокированы. Сначала разблокируйте студента.', 409)
+            if any(item['status']=='BLOCKED' for item in existing) or not any(item['status'] in ('ACTIVE','PENDING') for item in existing):
+                fail('Логин заблокирован. Сначала разблокируйте студента.', 409)
             password_hash = existing[0]['password_hash']
             account_status = 'ACTIVE' if any(item['status'] == 'ACTIVE' for item in existing) else 'PENDING'
         else:
@@ -7342,16 +9731,17 @@ def admin_create_student(body: NewStudentIn, db: Session=Depends(db_session),
             account_status = 'ACTIVE' if body.role == 'ORG_ADMIN' else 'PENDING'
 
         uid = scalar(db, '''INSERT INTO dorm_booking.users
-           (organization_id,login,last_name,first_name,middle_name,gender,citizenship_category,
+           (organization_id,login,last_name,first_name,middle_name,email,phone,gender,citizenship_category,
             role,password_hash,study_status,study_start_date,study_end_date,education_basis,faculty,
             education_program,course_number,education_level,study_form,group_name,status,benefit,student_ticket_number,
             allowed_dormitory_group,settlement_start_date,settlement_end_date,settlement_until_study_end)
-           VALUES(:org,:login,:last,:first,:middle,:gender,:cit,:role,:password_hash,:study_status,:study_start,
+           VALUES(:org,:login,:last,:first,:middle,:email,:phone,:gender,:cit,:role,:password_hash,:study_status,:study_start,
             :study_end,:basis,:faculty,:program,:course,:level,:form,:group_name,:status,:benefit,:ticket,
             :placement_group,:settlement_start,:settlement_end,:settlement_until)
            RETURNING id''',
            org=oid, login=login, last=body.last_name.strip(), first=body.first_name.strip(),
            middle=body.middle_name.strip() if body.middle_name else None,
+           email=contact_email, phone=contact_phone,
            gender=body.gender, cit=body.citizenship_category, password_hash=password_hash,
            role=body.role, study_status=body.study_status if body.role == 'STUDENT' else None,
            study_start=body.study_start_date if body.role == 'STUDENT' else None,
@@ -7395,49 +9785,72 @@ class StudentStatusIn(BaseModel):
     status: str
 
 
-@app.put('/api/admin/users/{user_id}/status')
-def admin_user_status(user_id: int, body: StudentStatusIn,
-                      db: Session = Depends(db_session), u: dict = Depends(current_user)):
-    oid = org_admin(u)
-    if body.status not in ('ACTIVE', 'BLOCKED'):
-        fail('Допускается только активация или блокировка пользователя.', 422)
-    target = row(db, """SELECT id,role,status FROM dorm_booking.users
-        WHERE id=:id AND organization_id=:org AND deleted_at IS NULL""", id=user_id, org=oid)
-    if not target or target['role'] not in ('STUDENT', 'GUEST', 'ORG_ADMIN'):
-        fail('Пользователь не найден', 404)
-    if body.status == 'BLOCKED' and user_id == u['id']:
-        fail('Нельзя заблокировать собственную учётную запись.', 409)
-    if target['status'] == body.status:
-        if body.status == 'BLOCKED':
-            revoke_user_sessions(db, user_id)
-            db.commit()
-        return {'ok': True, 'unchanged': True}
+def change_login_status(db, u, oid, user_ids, status, *, bulk=False):
+    """Select ticket rows for input, then expand STUDENT targets by org + case-insensitive login.
 
+    Lock the same logical login as login/card creation before updating rows or
+    revoking sessions. The selected card and all other profile data are retained.
+    """
+    ids=sorted(set(user_ids))
+    if not ids or len(ids)>5000 or status not in ('ACTIVE','BLOCKED'):
+        fail('Выберите пользователей и допустимый статус',422)
     try:
-        if target['role'] == 'ORG_ADMIN' and body.status == 'BLOCKED':
-            db.execute(text('SELECT id FROM dorm_booking.organizations WHERE id=:org FOR UPDATE'),
-                       {'org': oid})
-            organization_status = scalar(db, "SELECT status FROM dorm_booking.organizations WHERE id=:org", org=oid)
-            active_admins = scalar(db, """SELECT count(*) FROM dorm_booking.users
-                WHERE organization_id=:org AND role='ORG_ADMIN'
-                  AND status='ACTIVE' AND deleted_at IS NULL""", org=oid) or 0
-            if organization_status == 'ACTIVE' and active_admins <= 1:
-                fail('Нельзя заблокировать последнего активного администратора организации.', 409)
-
-        db.execute(text("""UPDATE dorm_booking.users SET status=:status
-            WHERE id=:id AND organization_id=:org AND deleted_at IS NULL"""),
-            {'status': body.status, 'id': user_id, 'org': oid})
-        if body.status == 'BLOCKED':
-            revoke_user_sessions(db, user_id)
-        log(db, u, 'USER_STATUS_CHANGED', 'users', user_id, body.status)
+        selected=rows(db,"""SELECT id,role,status,login FROM dorm_booking.users
+          WHERE organization_id=:org AND deleted_at IS NULL AND id=ANY(CAST(:ids AS bigint[])) ORDER BY id""",org=oid,ids=ids)
+        if len(selected)!=len(ids) or any(x['role'] not in ('STUDENT','GUEST','ORG_ADMIN') for x in selected):
+            fail('Пользователь не найден в вашей организации',422 if bulk else 404)
+        logins=sorted({x['login'].casefold() for x in selected if x['role']=='STUDENT'})
+        for login in logins:
+            db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':str(oid),'login':login})
+        # Serialize the last-administrator check before locking admin rows.
+        if any(x['role']=='ORG_ADMIN' for x in selected):
+            db.execute(text('SELECT id FROM dorm_booking.organizations WHERE id=:org FOR UPDATE'),{'org':oid})
+        targets=rows(db,"""SELECT id,role,status,login FROM dorm_booking.users
+          WHERE organization_id=:org AND deleted_at IS NULL AND
+           (id=ANY(CAST(:ids AS bigint[])) OR
+            (role='STUDENT' AND lower(login)=ANY(CAST(:logins AS text[]))))
+          ORDER BY id FOR UPDATE""",org=oid,ids=ids,logins=logins)
+        if not set(ids).issubset({x['id'] for x in targets}):
+            fail('Пользователь не найден',404)
+        target_ids=[x['id'] for x in targets]
+        if status=='BLOCKED' and u['id'] in target_ids:
+            fail('Нельзя заблокировать собственную учётную запись.',409)
+        if status=='BLOCKED':
+            selected_active_admins=sum(x['role']=='ORG_ADMIN' and x['status']=='ACTIVE' for x in targets)
+            if selected_active_admins:
+                active_admins=scalar(db,"""SELECT count(*) FROM dorm_booking.users WHERE organization_id=:org
+                    AND role='ORG_ADMIN' AND status='ACTIVE' AND deleted_at IS NULL""",org=oid) or 0
+                org_status=scalar(db,'SELECT status FROM dorm_booking.organizations WHERE id=:org',org=oid)
+                if org_status=='ACTIVE' and selected_active_admins>=active_admins:
+                    fail('Нельзя заблокировать последнего активного администратора организации.',409)
+        changed_ids=[x['id'] for x in targets if x['status']!=status and (status=='BLOCKED' or not bulk or x['status']=='BLOCKED' or x['role']=='STUDENT')]
+        if changed_ids:
+            db.execute(text("""UPDATE dorm_booking.users SET status=:status
+                WHERE organization_id=:org AND deleted_at IS NULL AND id=ANY(CAST(:ids AS bigint[]))"""),
+                {'status':status,'org':oid,'ids':changed_ids})
+        if status=='BLOCKED':
+            # Even an idempotent block revokes all outstanding sessions for the
+            # login; switching student ticket cannot restore access.
+            db.execute(text("""UPDATE dorm_booking.auth_sessions SET revoked_at=now()
+                WHERE user_id=ANY(CAST(:ids AS bigint[])) AND revoked_at IS NULL"""),{'ids':target_ids})
+        if changed_ids or status=='BLOCKED':
+            event=('USERS_BULK_BLOCKED' if status=='BLOCKED' else 'USERS_BULK_UNBLOCKED') if bulk else 'USER_STATUS_CHANGED'
+            log(db,u,event,'users',None if bulk else ids[0],status,
+                details={'user_ids':target_ids,'changed_ids':changed_ids,'student_logins':logins,'count':len(changed_ids)})
         db.commit()
-        return {'ok': True}
+        return {'ok':True,'count':len(changed_ids),'unchanged':len(target_ids)-len(changed_ids),'affected_ids':target_ids}
     except HTTPException:
         db.rollback()
         raise
     except SQLAlchemyError as exc:
         db.rollback()
         raise wrap_db_error(exc)
+
+
+@app.put('/api/admin/users/{user_id}/status')
+def admin_user_status(user_id:int, body:StudentStatusIn,
+                      db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return change_login_status(db,u,org_admin(u),[user_id],body.status)
 
 
 class AdminUserEditIn(BaseModel):
@@ -7628,98 +10041,13 @@ class BulkUserBlockIn(BaseModel):
 
 
 @app.post('/api/admin/users/bulk-block')
-def admin_bulk_block_users(body: BulkUserBlockIn,
-                           db: Session = Depends(db_session), u: dict = Depends(current_user)):
-    oid = org_admin(u)
-    user_ids = list(dict.fromkeys(body.user_ids))
-    if len(user_ids) > 5000:
-        fail('За одну операцию можно выбрать не более 5000 пользователей.', 422)
-    if u['id'] in user_ids:
-        fail('Нельзя заблокировать собственную учётную запись.', 409)
-
-    placeholders = ','.join(f':id_{index}' for index in range(len(user_ids)))
-    params = {'org': oid, **{f'id_{index}': value for index, value in enumerate(user_ids)}}
-    targets = rows(db, f"""SELECT id,role,status FROM dorm_booking.users
-        WHERE organization_id=:org AND deleted_at IS NULL AND id IN ({placeholders})
-        ORDER BY id FOR UPDATE""", **params)
-    allowed_roles = {'STUDENT', 'GUEST', 'ORG_ADMIN'}
-    if len(targets) != len(user_ids) or any(item['role'] not in allowed_roles for item in targets):
-        fail('Выберите только существующих пользователей этой организации.', 422)
-
-    selected_active_admins = sum(1 for item in targets
-        if item['role'] == 'ORG_ADMIN' and item['status'] == 'ACTIVE')
-    if selected_active_admins:
-        db.execute(text('SELECT id FROM dorm_booking.organizations WHERE id=:org FOR UPDATE'), {'org': oid})
-        active_org_admins = scalar(db, """SELECT count(*) FROM dorm_booking.users
-            WHERE organization_id=:org AND role='ORG_ADMIN' AND status='ACTIVE' AND deleted_at IS NULL""",
-            org=oid) or 0
-        organization_status = scalar(db, "SELECT status FROM dorm_booking.organizations WHERE id=:org", org=oid)
-        if organization_status == 'ACTIVE' and selected_active_admins >= active_org_admins:
-            fail('Нельзя заблокировать всех активных администраторов организации. Оставьте минимум одного активного администратора.', 409)
-
-    to_block = [item['id'] for item in targets if item['status'] != 'BLOCKED']
-    changed = len(to_block)
-    try:
-        if to_block:
-            block_placeholders = ','.join(f':block_id_{index}' for index in range(len(to_block)))
-            block_params = {'org': oid, **{f'block_id_{index}': value for index, value in enumerate(to_block)}}
-            db.execute(text(f"""UPDATE dorm_booking.users SET status='BLOCKED'
-                WHERE id IN ({block_placeholders}) AND organization_id=:org AND deleted_at IS NULL
-                  AND status<>'BLOCKED'"""), block_params)
-            log(db, u, 'USERS_BULK_BLOCKED', 'users', None,
-                message=f'Заблокировано пользователей: {changed}',
-                details={'user_ids': to_block, 'count': changed})
-        session_placeholders = ','.join(f':session_id_{index}' for index in range(len(user_ids)))
-        session_params = {f'session_id_{index}': value for index, value in enumerate(user_ids)}
-        db.execute(text(f"""UPDATE dorm_booking.auth_sessions SET revoked_at=now()
-            WHERE user_id IN ({session_placeholders}) AND revoked_at IS NULL"""), session_params)
-        db.commit()
-        return {'count': changed, 'unchanged': len(user_ids) - changed}
-    except HTTPException:
-        db.rollback()
-        raise
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise wrap_db_error(exc)
+def admin_bulk_block_users(body:BulkUserBlockIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return change_login_status(db,u,org_admin(u),body.user_ids,'BLOCKED',bulk=True)
 
 
 @app.post('/api/admin/users/bulk-unblock')
-def admin_bulk_unblock_users(body: BulkUserBlockIn,
-                             db: Session = Depends(db_session), u: dict = Depends(current_user)):
-    oid = org_admin(u)
-    user_ids = list(dict.fromkeys(body.user_ids))
-    if len(user_ids) > 5000:
-        fail('За одну операцию можно выбрать не более 5000 пользователей.', 422)
-
-    placeholders = ','.join(f':id_{index}' for index in range(len(user_ids)))
-    params = {'org': oid, **{f'id_{index}': value for index, value in enumerate(user_ids)}}
-    targets = rows(db, f"""SELECT id,role,status FROM dorm_booking.users
-        WHERE organization_id=:org AND deleted_at IS NULL AND id IN ({placeholders})
-        ORDER BY id FOR UPDATE""", **params)
-    allowed_roles = {'STUDENT', 'GUEST', 'ORG_ADMIN'}
-    if len(targets) != len(user_ids) or any(item['role'] not in allowed_roles for item in targets):
-        fail('Выберите только существующих пользователей этой организации.', 422)
-
-    to_unblock = [item['id'] for item in targets if item['status'] == 'BLOCKED']
-    changed = len(to_unblock)
-    try:
-        if to_unblock:
-            unblock_placeholders = ','.join(f':unblock_id_{index}' for index in range(len(to_unblock)))
-            unblock_params = {'org': oid, **{f'unblock_id_{index}': value for index, value in enumerate(to_unblock)}}
-            db.execute(text(f"""UPDATE dorm_booking.users SET status='ACTIVE'
-                WHERE id IN ({unblock_placeholders}) AND organization_id=:org AND deleted_at IS NULL
-                  AND status='BLOCKED'"""), unblock_params)
-            log(db, u, 'USERS_BULK_UNBLOCKED', 'users', None,
-                message=f'Разблокировано пользователей: {changed}',
-                details={'user_ids': to_unblock, 'count': changed})
-        db.commit()
-        return {'count': changed, 'unchanged': len(user_ids) - changed}
-    except HTTPException:
-        db.rollback()
-        raise
-    except SQLAlchemyError as exc:
-        db.rollback()
-        raise wrap_db_error(exc)
+def admin_bulk_unblock_users(body:BulkUserBlockIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return change_login_status(db,u,org_admin(u),body.user_ids,'ACTIVE',bulk=True)
 
 
 def _excel_date_value(value):
@@ -8086,9 +10414,9 @@ async def import_users(file: UploadFile=File(...), db: Session=Depends(db_sessio
                 for profile in profiles:
                     errors.append({'row': profile['row'], 'error': 'Для существующего логина используйте прежний пароль.'})
             existing_statuses = {item['status'] for item in existing}
-            if not (existing_statuses & {'ACTIVE', 'PENDING'}):
+            if 'BLOCKED' in existing_statuses or not (existing_statuses & {'ACTIVE', 'PENDING'}):
                 for profile in profiles:
-                    errors.append({'row': profile['row'], 'error': 'Все записи этого логина заблокированы. Сначала разблокируйте студента.'})
+                    errors.append({'row': profile['row'], 'error': 'Логин заблокирован или недоступен. Сначала разблокируйте студента.'})
             existing_ticket_set = {str(item['student_ticket_number']).strip().casefold()
                                    for item in existing if item.get('student_ticket_number')}
             for profile in profiles:
@@ -8387,6 +10715,8 @@ async def import_student_settlement_assignments(file: UploadFile=File(...), db: 
         if not target:
             errors.append({'row':item['row'],'error':'Студенческий билет с такой парой логин + номер билета не найден'})
             continue
+        if item['start'] and target.get('study_end_date') and (item['end'] is None or item['end']==_as_date(target['study_end_date'])):
+            item['until']=True
         try:
             item['group'],item['start'],item['end'],item['until']=validate_student_settlement_fields(
                 item['group'],item['start'],item['end'],item['until'],target.get('study_end_date'))
@@ -8725,6 +11055,119 @@ def create_tariff(body:TariffIn,db:Session=Depends(db_session),u:dict=Depends(cu
         raise wrap_db_error(e)
 
 
+
+class OneCBedTariffIn(BaseModel):
+    # The room parameters are verified again while the bed and room are locked.
+    room_id: int = Field(gt=0)
+    building_id: int = Field(gt=0)
+    category_id: int = Field(gt=0)
+    capacity: int = Field(gt=0)
+    tariff_id: Optional[int] = Field(default=None, gt=0)
+    monthly_amount: Optional[Decimal] = Field(default=None, ge=0, max_digits=12, decimal_places=2, allow_inf_nan=False)
+    billing_unit: Literal['MONTH', 'DAY'] = 'MONTH'
+    occupant_category: Literal['ANY','BUDGET','PAID','GUEST'] = 'ANY'
+    citizenship_category: Literal['ANY','RUSSIAN','FOREIGN'] = 'ANY'
+    season_id: Optional[int] = Field(default=None, gt=0)
+
+
+def _onec_tariff_bed_context(db, oid, bed_id, lock=False):
+    # Only this organization's physical inventory is writable. Using an explicit
+    # bed ID (not a public tariff number) prevents cross-organization links.
+    bed = row(db, """SELECT b.id,b.room_id,b.status,b.tariff_id,r.building_id,
+          r.comfort_category_id AS category_id,r.capacity
+        FROM dorm_booking.beds b JOIN dorm_booking.rooms r
+          ON r.id=b.room_id AND r.organization_id=b.organization_id
+        WHERE b.id=:id AND b.organization_id=:org""" +
+        (' FOR UPDATE OF b,r' if lock else ''), id=bed_id, org=oid)
+    if not bed:
+        fail('Койко-место не найдено в вашей организации',404)
+    if bed['status']=='ARCHIVED':
+        fail('Сначала введите койко-место в эксплуатацию',409)
+    if not bed['category_id']:
+        fail('Сначала укажите категорию комфортности комнаты',409)
+    return bed
+
+
+@app.get('/api/admin/onec/beds/{bed_id}/tariffs')
+def onec_bed_tariff_options(bed_id:int, db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    bed=_onec_tariff_bed_context(db,oid,bed_id)
+    tariffs=rows(db,"""SELECT t.id,t.tariff_number,t.amount,t.billing_unit,t.occupant_category,
+          t.citizenship_category,t.season_id,s.name AS season_name,
+          EXISTS(SELECT 1 FROM dorm_booking.bed_tariff_links l
+            WHERE l.bed_id=:bed AND l.organization_id=:org AND l.tariff_id=t.id) AS already_linked
+        FROM dorm_booking.tariffs t LEFT JOIN dorm_booking.tariff_seasons s ON s.id=t.season_id
+        WHERE t.organization_id=:org AND t.building_id=:building AND t.comfort_category_id=:category
+          AND t.room_capacity=:capacity AND t.status='ACTIVE' ORDER BY t.tariff_number""",
+        bed=bed_id,org=oid,building=bed['building_id'],category=bed['category_id'],capacity=bed['capacity'])
+    return {'bed':bed,'tariffs':tariffs,
+            'seasons':rows(db,'SELECT id,name FROM dorm_booking.tariff_seasons WHERE organization_id=:org ORDER BY name,id',org=oid)}
+
+
+@app.post('/api/admin/onec/beds/{bed_id}/tariffs')
+def onec_add_bed_tariff(bed_id:int, body:OneCBedTariffIn,
+                        db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    try:
+        # Serialize creation of equivalent tariffs (also for different beds).
+        # Use the hierarchy lock in the same order as the bed edit operation.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"),{'org':oid})
+        bed=_onec_tariff_bed_context(db,oid,bed_id,lock=True)
+        if any(int(bed[key])!=getattr(body,key) for key in ('room_id','building_id','category_id','capacity')):
+            fail('Характеристики комнаты изменились. Закройте окно и откройте его заново.',409)
+        tid=body.tariff_id
+        created=False
+        if tid is None:
+            if body.monthly_amount is None:
+                fail('Укажите стоимость тарифа',422)
+            if not scalar(db,"SELECT 1 FROM dorm_booking.comfort_categories WHERE id=:id AND organization_id=:org AND is_active",id=bed['category_id'],org=oid):
+                fail('Категория комфортности неактивна',409)
+            if body.season_id is not None and not scalar(db,"SELECT 1 FROM dorm_booking.tariff_seasons WHERE id=:id AND organization_id=:org",id=body.season_id,org=oid):
+                fail('Сезон не найден в вашей организации',422)
+            # The existing schema prohibits duplicate active tariffs with identical
+            # scope. Reuse an exact match; never silently change a shared tariff.
+            params=dict(org=oid,building=bed['building_id'],category=bed['category_id'],capacity=bed['capacity'],
+                        occupant=body.occupant_category,cit=body.citizenship_category,season=body.season_id)
+            existing=row(db,"""SELECT id,tariff_number,amount,billing_unit FROM dorm_booking.tariffs
+              WHERE organization_id=:org AND building_id=:building AND comfort_category_id=:category
+                AND room_capacity=:capacity AND occupant_category=:occupant AND citizenship_category=:cit
+                AND season_id IS NOT DISTINCT FROM CAST(:season AS bigint) AND status='ACTIVE' FOR UPDATE""",**params)
+            if existing:
+                if Decimal(str(existing['amount']))!=body.monthly_amount or existing['billing_unit']!=body.billing_unit:
+                    fail(f"Уже есть активный тариф №{existing['tariff_number']} с такими условиями. Выберите его в списке или задайте другие условия. Общая цена не изменена.",409)
+                tid=existing['id']
+            else:
+                tid=scalar(db,"""INSERT INTO dorm_booking.tariffs
+                  (organization_id,building_id,comfort_category_id,room_capacity,occupant_category,citizenship_category,season_id,amount,billing_unit)
+                  VALUES (:org,:building,:category,:capacity,:occupant,:cit,:season,:amount,:unit) RETURNING id""",
+                  **params,amount=body.monthly_amount,unit=body.billing_unit)
+                created=True
+                log(db,u,'TARIFF_CREATED','tariffs',tid)
+        # Hold the selected tariff until commit, so concurrent archival cannot
+        # turn an otherwise valid assignment into an inactive link.
+        if not scalar(db,"SELECT id FROM dorm_booking.tariffs WHERE id=:id AND organization_id=:org FOR UPDATE",id=tid,org=oid):
+            fail('Тариф не найден в вашей организации',404)
+        # Reuse the existing policy validator. Append, rather than replace, links.
+        validate_assigned_tariffs(db,oid,bed['building_id'],bed['category_id'],bed['capacity'],[tid])
+        db.execute(text("""INSERT INTO dorm_booking.bed_tariff_links(organization_id,bed_id,tariff_id)
+          VALUES (:org,:bed,:tid) ON CONFLICT (bed_id,tariff_id) DO NOTHING"""),{'org':oid,'bed':bed_id,'tid':tid})
+        # Preserve other links and the primary legacy tariff when it is active.
+        db.execute(text("""UPDATE dorm_booking.beds b SET tariff_id=:tid WHERE b.id=:bed AND b.organization_id=:org
+          AND NOT EXISTS(SELECT 1 FROM dorm_booking.tariffs t
+            WHERE t.id=b.tariff_id AND t.organization_id=b.organization_id AND t.status='ACTIVE')"""),
+          {'org':oid,'bed':bed_id,'tid':tid})
+        log(db,u,'BED_UPDATED','beds',bed_id,details={'added_tariff_id':tid,'source':'onec'})
+        number=scalar(db,"SELECT tariff_number FROM dorm_booking.tariffs WHERE id=:id AND organization_id=:org",id=tid,org=oid)
+        publication=_onec_try_publish_bed(db,u,oid,bed_id,room_id=bed['room_id'])
+        db.commit()
+        return {'id':tid,'tariff_number':number,'created':created,**publication}
+    except HTTPException:
+        db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise wrap_db_error(exc)
+
 @app.put('/api/admin/tariffs/{tariff_id}')
 def edit_tariff(tariff_id:int,body:TariffIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
@@ -8971,6 +11414,7 @@ def platform_org_update(organization_id: int, body: OrgIn,
 # Table names in these errors are shown as readable object categories, never SQL.
 ORG_DEPENDENCY_LABELS = {
     'partner_applications':'заявки партнёров', 'partner_invitations':'согласования партнёров',
+    'university_bed_transfers':'переданные койко-места', 'university_transfer_booking_pauses':'приостановки передачи',
     'users':'пользователи', 'buildings':'общежития', 'bookings':'бронирования',
     'beds':'койко-места', 'floors':'этажи', 'rooms':'комнаты',
     'blocks':'блоки', 'faculties':'факультеты', 'tariffs':'тарифы', 'booking_rules':'правила бронирования',
@@ -8995,6 +11439,8 @@ def platform_org_delete(organization_id: int,
         AND role='ORG_ADMIN' AND deleted_at IS NULL)""", org=organization_id):
         fail('Нельзя удалить организацию, пока в ней есть администраторы. Сначала удалите всех администраторов, включая заблокированных.',409)
     try:
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE owner_id=:org OR recipient_id=:org)",org=organization_id):
+            fail('Сначала завершите передачу койко-мест и урегулируйте действующие бронирования.',409)
         if not scalar(db, "SELECT to_regprocedure('dorm_booking.purge_organization_v85(bigint,bigint)') IS NOT NULL"):
             fail('Выполните SQL-миграцию v8.5 для полного удаления организаций',503)
         revoke_organization_sessions(db,organization_id)
@@ -9826,7 +12272,7 @@ def export_bed_registry(
         (SELECT qp.name FROM dorm_booking.quota_pool_beds pb
           JOIN dorm_booking.quota_pools qp ON qp.id=pb.pool_id
           WHERE pb.organization_id=b.organization_id AND pb.bed_id=b.id) AS pool_name,
-        state.occupancy_status, occupancy_owner.login AS occupancy_login
+        state.occupancy_status, occupancy_owner.login AS occupancy_login, occupancy_owner.booking_offset_amount
       FROM dorm_booking.beds b
       JOIN dorm_booking.rooms r ON r.id=b.room_id AND r.organization_id=b.organization_id
       JOIN dorm_booking.floors f ON f.id=r.floor_id AND f.organization_id=r.organization_id
@@ -9834,9 +12280,9 @@ def export_bed_registry(
       LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id AND bl.organization_id=r.organization_id
       LEFT JOIN dorm_booking.comfort_categories cc
         ON cc.id=r.comfort_category_id AND cc.organization_id=r.organization_id
-      CROSS JOIN LATERAL (SELECT {BED_OCCUPANCY_STATUS_SQL} AS occupancy_status) state
+      CROSS JOIN LATERAL (SELECT {admin_occupancy_sql(BED_OCCUPANCY_STATUS_SQL)} AS occupancy_status) state
       LEFT JOIN LATERAL (
-        SELECT occupant.login
+        SELECT occupant.login,bk_owner.booking_offset_amount
         FROM dorm_booking.bed_periods bp_owner
         LEFT JOIN dorm_booking.bookings bk_owner
           ON bk_owner.bed_period_id=bp_owner.id
@@ -9854,7 +12300,7 @@ def export_bed_registry(
           WHEN bp_owner.period_type='EXISTING_OCCUPANCY'
             AND bp_owner.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
           WHEN bp_owner.period_type='BOOKING' AND bk_owner.status='CONFIRMED'
-            AND bp_owner.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 1
+            {admin_group_arrival_condition('bp_owner','bk_owner')}
           WHEN bp_owner.period_type='MAINTENANCE'
             AND bp_owner.check_in_date<={BED_OCCUPANCY_TODAY_SQL} THEN 2
           WHEN bp_owner.period_type='BOOKING' AND bk_owner.status='PENDING_ADMIN' THEN 3
@@ -9908,7 +12354,7 @@ def export_bed_registry(
             structure_status.get(item.get('room_status'), item.get('room_status') or ''),
             structure_status.get(item.get('floor_status'), item.get('floor_status') or ''),
             structure_status.get(item.get('block_status'), item.get('block_status') or '') if item.get('block_status') else '',
-            item.get('pool_id') or '', item.get('pool_name') or '',
+            item.get('pool_id') or '', item.get('pool_name') or '', item.get('booking_offset_amount'),
         ])
 
     filters = [
@@ -9928,7 +12374,7 @@ def export_bed_registry(
     headers_before_tariffs = ['ID койко-места', 'Общежитие', 'Этаж', 'Блок', 'Номер комнаты',
         'Вместимость', 'Категория комфортности', 'Номер койко-места', 'Пол']
     headers_after_tariffs = ['Статус койко-места', 'ID комнаты', 'Занятость', 'Логин',
-        'Статус комнаты', 'Статус этажа', 'Статус блока', 'ID пула', 'Название пула']
+        'Статус комнаты', 'Статус этажа', 'Статус блока', 'ID пула', 'Название пула', 'Сумма взаимозачёта, руб.']
     tariff_headers = [f'Тариф {number}' for number in tariff_numbers]
     headers = headers_before_tariffs + tariff_headers + headers_after_tariffs
 
@@ -10185,7 +12631,7 @@ def export_user_registry(
           bk.created_at,COALESCE(bp.check_in_date,qp.check_in_date) AS check_in,
           COALESCE(bp.check_out_date,qp.check_out_date) AS check_out,
           bu.name AS building_name,f.floor_number,r.room_number,b.bed_number,
-          pool.name AS pool_name,bk.booking_amount,bk.tariff_amount_snapshot
+          pool.name AS pool_name,bk.booking_amount,bk.booking_offset_percent,bk.booking_offset_amount,bk.tariff_amount_snapshot
         FROM dorm_booking.bookings bk
         JOIN dorm_booking.users u ON u.id=bk.person_user_id
         LEFT JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
@@ -10273,7 +12719,7 @@ def export_user_registry(
         item.get('created_at'), item.get('check_in'), item.get('check_out'),
         item.get('building_name') or '', item.get('floor_number') or '',
         item.get('room_number') or '', item.get('bed_number') or '', item.get('pool_name') or '',
-        item.get('booking_amount'), item.get('tariff_amount_snapshot'),
+        item.get('booking_amount'), item.get('tariff_amount_snapshot'), item.get('booking_offset_percent'), item.get('booking_offset_amount'),
     ] for item in bookings]
 
     metadata = [
@@ -10300,7 +12746,7 @@ def export_user_registry(
     booking_headers = ['ID бронирования', 'ID пользователя', 'Логин', 'ФИО', 'Роль',
         'Тип бронирования', 'Статус заявки', 'Дата создания', 'Дата заезда', 'Дата выезда',
         'Общежитие', 'Этаж', 'Комната', 'Койко-место', 'Пул', 'Сумма бронирования',
-        'Снимок тарифа']
+        'Снимок тарифа', 'Взаимозачёт, %', 'Сумма взаимозачёта, руб.']
     return _export_xlsx_response('Пользователи', user_headers, user_records,
         'user_registry.xlsx', metadata,
         extra_sheets=[('Бронирования', booking_headers, booking_records),
@@ -11016,7 +13462,8 @@ def reject_guest(gid:int,body:GuestDecision,db:Session=Depends(db_session),u:dic
 def public_config():
     # EvaMaps search runs in the browser using a domain-bound public project key.
     return {'maps_provider': 'EvaMaps', 'geocoding_provider': 'EvaMaps',
-            'evamaps_public_key': os.environ.get('EVAMAPS_PUBLIC_KEY', '').strip()}
+            'evamaps_public_key': os.environ.get('EVAMAPS_PUBLIC_KEY', '').strip(),
+            'payment_provider':'gpb_test' if GPB.enabled else 'legacy'}
 
 
 class QuoteInput(BaseModel):
@@ -11027,6 +13474,17 @@ class QuoteInput(BaseModel):
     check_out: Optional[date] = None  # Only the guest specifies checkout
 
 
+def booking_offset_quote(db, user, amount):
+    if user.get('role')!='STUDENT': return {}
+    policy=row(db,"""SELECT br.booking_offset_percent FROM dorm_booking.booking_rules br
+        JOIN dorm_booking.organizations o ON o.id=br.organization_id
+        WHERE br.organization_id=:org AND o.organization_type='UNIVERSITY' AND br.booking_offset_enabled""",org=user['organization_id'])
+    if not policy: return {}
+    percent=Decimal(str(policy['booking_offset_percent']))
+    credit=(Decimal(str(amount))*percent/Decimal(100)).quantize(Decimal('0.01'),rounding=ROUND_HALF_UP)
+    return {'booking_offset_percent':percent,'booking_offset_amount':credit}
+
+
 @app.post('/api/quote')
 def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(current_user)):
     roles(u,'STUDENT','GUEST')
@@ -11034,26 +13492,32 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
     require_student_booking_permission(db, u)
     offer_building_id = require_guest_offer(db,u,body.mode,body.offer_id)
     host_org_id = partner_host_id(db, u, offer_building_id)
-    finish, _ = (booking_period_for_person(db, u, body.check_in, body.check_out, host_org_id=host_org_id)
-                 if host_org_id else booking_period_for_person(db, u, body.check_in, body.check_out))
-    category='GUEST' if u['role']=='GUEST' else u.get('education_basis')
-    citizenship=u.get('citizenship_category')
+    selected_tariff_id = None
+    booking_user = u
+    if u['role'] == 'STUDENT':
+        booking_user, finish, _selection, selected_tariff_id, offer = student_offer_booking_context(
+            db, u, body.mode, body.offer_id, offer_building_id, body.check_in, host_org_id=host_org_id)
+        category = booking_user.get('education_basis')
+        citizenship = booking_user.get('citizenship_category')
+    else:
+        finish, _ = booking_period_for_person(db, u, body.check_in, body.check_out,
+                                               host_org_id=host_org_id)
+        category = 'GUEST'
+        citizenship = u.get('citizenship_category')
+        if body.mode=='EXACT_BED':
+            offer=row(db,"""SELECT b.organization_id,r.building_id,r.comfort_category_id,r.capacity,
+                      b.tariff_id
+              FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+              WHERE b.id=:id AND b.status='ACTIVE'""",id=body.offer_id)
+        elif body.mode=='QUOTA':
+            offer=row(db,"""SELECT organization_id,building_id,comfort_category_id,room_capacity AS capacity
+              FROM dorm_booking.quota_pools WHERE id=:id AND status='ACTIVE'""",id=body.offer_id)
+        else:
+            fail('Неизвестный режим бронирования')
+        if not offer:
+            fail('Предложение не найдено',404)
     if not category or not citizenship:
         fail('У пользователя не указана категория проживания или гражданство')
-    if body.mode=='EXACT_BED':
-        offer=row(db,"""SELECT b.organization_id,r.building_id,r.comfort_category_id,r.capacity,
-                  b.tariff_id
-          FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
-          WHERE b.id=:id AND b.status='ACTIVE'""",id=body.offer_id)
-    elif body.mode=='QUOTA':
-        offer=row(db,"""SELECT organization_id,building_id,comfort_category_id,room_capacity AS capacity
-          FROM dorm_booking.quota_pools WHERE id=:id AND status='ACTIVE'""",id=body.offer_id)
-    else:
-        fail('Неизвестный режим бронирования')
-    if not offer:
-        fail('Предложение не найдено',404)
-    if u.get('role') == 'STUDENT' and offer_building_id is not None:
-        enforce_student_settlement_eligibility(db, u, offer_building_id, body.check_in, finish)
     if offer['organization_id']!=u['organization_id']:
         rule=row(db,"SELECT * FROM dorm_booking.booking_rules WHERE organization_id=:org",org=offer['organization_id'])
         today=clock_date(db)
@@ -11120,7 +13584,7 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
              pool=body.offer_id,gender=u.get('gender'),start=body.check_in,finish=finish)
         if not physical_available:
             fail('На выбранные даты нет свободных физических мест, подходящих вам по полу', 409)
-    tariff_id=scalar(db,"""SELECT dorm_booking.assigned_tariff_id(
+    tariff_id = selected_tariff_id if selected_tariff_id is not None else scalar(db,"""SELECT dorm_booking.assigned_tariff_id(
         :mode,:item,:org,:building,:comfort,CAST(:capacity AS smallint),:occupant,:citizenship,:start)
         """,mode=body.mode,item=body.offer_id,org=offer['organization_id'],
         building=offer['building_id'],comfort=offer['comfort_category_id'],
@@ -11138,11 +13602,449 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
     building_photo=row(db,"SELECT name AS building_name FROM dorm_booking.buildings WHERE id=:id",id=offer['building_id']) or {}
     images=accommodation_images(db, offer['organization_id'], offer['comfort_category_id'],
                                body.offer_id if body.mode=='EXACT_BED' else None)
-    return {'tariff_id':tariff_id, 'building_name':building_photo.get('building_name'),
+    return {'tariff_id':tariff_id, 'booking_organization_id':offer['organization_id'], 'building_name':building_photo.get('building_name'),
             'photo_url':images[0]['relative_path'] if images else None,'photos':images,
             'monthly_amount':float(tariff['amount']),'tariff_unit':tariff['billing_unit'],
             'stay_amount':float(stay),'booking_amount':float(fee['result_amount']),
-            'mode':fee['mode'],'coefficient':float(fee['coefficient']) if fee['coefficient'] is not None else None}
+            **booking_offset_quote(db,u,fee['result_amount']),
+            'mode':fee['mode'],'coefficient':float(fee['coefficient']) if fee['coefficient'] is not None else None,
+            'cancellation_hours':booking_cancel_hours(db,offer['organization_id'])}
+
+
+# Gazprombank test-mode acquiring. The order is independent of the reservation:
+# no confirmed booking may exist until the bank confirms successful preauthorization.
+class GPBStartIn(BookingIn):
+    request_id: str = Field(min_length=36,max_length=36)
+    expected_amount_minor: int = Field(ge=0,le=999999999999)
+    expected_cancellation_hours: Optional[Decimal] = Field(default=None,ge=MIN_CANCELLATION_HOURS,le=MAX_CANCELLATION_HOURS,max_digits=5,decimal_places=2)
+
+
+class GPBBundleStartIn(BookingBundleIn):
+    request_id: str = Field(min_length=36,max_length=36)
+    expected_amount_minor: int = Field(ge=0,le=999999999999)
+    expected_cancellation_hours: Optional[Decimal] = Field(default=None,ge=MIN_CANCELLATION_HOURS,le=MAX_CANCELLATION_HOURS,max_digits=5,decimal_places=2)
+
+
+def booking_cancel_hours(db, organization_id):
+    return scalar(db,"SELECT cancellation_hours FROM dorm_booking.booking_rules WHERE organization_id=:org",org=organization_id) or DEFAULT_CANCELLATION_HOURS
+
+
+def gpb_identity(u):
+    return f"student:{u['organization_id']}:{u['login'].lower()}" if u['role']=='STUDENT' else f"guest:{u['id']}"
+
+
+def gpb_require_enabled():
+    if not GPB.enabled: fail('Тестовая оплата Газпромбанка отключена.',503)
+
+
+def gpb_user(db, order):
+    return row(db,"""SELECT u.*,o.organization_type FROM dorm_booking.users u
+      JOIN dorm_booking.organizations o ON o.id=u.organization_id
+      WHERE u.id=:id AND u.organization_id=:org AND u.role IN ('STUDENT','GUEST')
+      AND u.status='ACTIVE' AND u.deleted_at IS NULL AND o.status='ACTIVE' AND o.platform_blocked_at IS NULL""",
+      id=order['owner_user_id'],org=order['organization_id'])
+
+
+def gpb_quote_order(db,u,body):
+    require_student_booking_permission(db,u,lock=True)
+    if body.mode not in ('EXACT_BED','QUOTA'): fail('Неверный способ бронирования',422)
+    if u['role']=='STUDENT':
+        if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+          JOIN dorm_booking.users p ON p.id=bk.person_user_id
+          WHERE p.organization_id=:org AND lower(p.login)=lower(:login) AND p.role='STUDENT'
+          AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)""",org=u['organization_id'],login=u['login']):
+            fail('У этого логина уже есть действующая бронь без заселения.',409)
+    q=quote(QuoteInput(mode=body.mode,offer_id=body.offer_id,check_in=body.check_in,check_out=body.check_out,
+                       student_card_id=body.student_card_id),db,u)
+    building_id=require_guest_offer(db,u,body.mode,body.offer_id)
+    if u['role']=='GUEST':
+        finish,_=booking_period_for_person(db,u,body.check_in,body.check_out,
+                                        host_org_id=partner_host_id(db,u,building_id))
+        validate_guest_booking_period(db,u,body.check_in,finish,body.guest_access_id)
+    reserve_arrival_slot(db,arrival_organization(db,building_id),body.check_in,body.arrival_time)
+    return minor_units(q['booking_amount']),q['booking_organization_id']
+
+
+def gpb_draft_model(kind,draft):
+    if kind=='SINGLE':return BookingIn(**draft)
+    if kind=='BUNDLE':return BookingBundleIn(**draft)
+    raise ValueError('Unknown payment draft')
+
+
+def gpb_quote_draft(db,u,kind,draft):
+    body=gpb_draft_model(kind,draft)
+    if kind=='SINGLE':return gpb_quote_order(db,u,body)
+    roles(u,'STUDENT')
+    # Preview uses the same login → arrival → bed lock ordering as actual creation.
+    q=bundle_reserve(db,body,u,preview=True,validate_arrival=True)
+    if not q['ready']:fail('Места или участники общей заявки больше недоступны. Проверьте выбор.',409)
+    return minor_units(q['booking_amount']),q['booking_organization_id']
+
+
+def gpb_create_target(db,u,kind,draft,amount,host,background_tasks=None,*,commit=False):
+    body=gpb_draft_model(kind,draft)
+    if kind=='SINGLE':
+        result=_create_booking(body,background_tasks,db,u,commit=commit,expected_minor=amount,expected_host=host)
+        return {'booking_id':result['id']}
+    roles(u,'STUDENT')
+    with db.begin_nested():
+        result=bundle_reserve(db,body,u,preview=False)
+        if not result['ready']:fail('Места или участники общей заявки больше недоступны.',409)
+        # Compare the authoritative total of all committed-to-be booking lines,
+        # not a frontend total or the initiator's individual booking fee.
+        if minor_units(result['booking_amount'])!=amount or result['booking_organization_id']!=host:
+            fail('Стоимость или организация размещения изменилась. Требуется новая оплата.',409)
+        events=bundle_events(db,result['id'],[],'/api/booking-bundles')
+    if commit:
+        db.commit()
+        for event in events:_schedule_onec_system_event(background_tasks,event)
+    return {'bundle_id':result['id']}
+
+
+def gpb_visible(order):
+    return {'order_id':order['id'],'status':order['state'],'booking_id':order.get('booking_id'),'bundle_id':order.get('bundle_id'),
+            'cancellation_seconds':order.get('cancellation_seconds'),
+            'amount_minor':order['amount_minor'],'currency':'RUB','capture_due_at':order.get('capture_due_at'),
+            'expires_at':order.get('expires_at'),'message':{
+                'AWAITING':'Ожидаем подтверждения банка.',
+                'HELD':'Блокировка средств подтверждена. Бронирование оформлено.',
+                'CAPTURE_PENDING':'Банк обрабатывает завершение оплаты.',
+                'CAPTURED':'Оплата подтверждена.',
+                'RELEASE_PENDING':'Отправляем в банк запрос на снятие блокировки. Дождитесь подтверждения.',
+                'RELEASED':'Банк подтвердил отмену платежа или возврат.',
+                'FAILED':'Оплата не прошла или время оформления истекло.',
+                'REVIEW':'Статус требует сверки с банком. Повторно не оплачивайте.',
+            }.get(order['state'],'Ожидаем подтверждения банка.')}
+
+
+@app.get('/api/payments/config')
+def payment_config(u:dict=Depends(current_user)):
+    roles(u,'STUDENT','GUEST')
+    return {'provider':'gpb_test' if GPB.enabled else 'legacy',
+            'enabled':GPB.enabled,'bundle_payment_enabled':True}
+
+
+@app.post('/api/payments/gpb/start')
+def gpb_start(body:GPBStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return gpb_start_order(body,'SINGLE',background_tasks,db,u)
+
+
+@app.post('/api/payments/gpb/bundle/start')
+def gpb_start_bundle(body:GPBBundleStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT')
+    return gpb_start_order(body,'BUNDLE',background_tasks,db,u)
+
+
+def gpb_start_order(body,kind,background_tasks,db,u):
+    roles(u,'STUDENT','GUEST');gpb_require_enabled()
+    try:
+        if str(uuid.UUID(body.request_id))!=body.request_id.lower(): raise ValueError()
+    except (ValueError,AttributeError):
+        fail('Некорректный идентификатор запроса.',422)
+    identity=gpb_identity(u)
+    draft=gpb_draft_model(kind,body.model_dump()).model_dump(mode='json')
+    # One unfinished checkout per payer across every booking type. Replay is
+    # permitted only for an identical immutable draft and amount.
+    old=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+        WHERE identity_key=:identity AND request_id=:req FOR UPDATE""",identity=identity,req=body.request_id)
+    if old:
+        if old['draft_kind']!=kind or old['draft']!=draft or old['amount_minor']!=body.expected_amount_minor or (body.expected_cancellation_hours is not None and cancellation_seconds(body.expected_cancellation_hours)!=old['cancellation_seconds']):
+            fail('Параметры оплаты изменились. Создайте новый запрос.',409)
+        result=gpb_visible(old)
+        if old['state']=='AWAITING' and not old['bank_token'] and old['expires_at']>scalar(db,'SELECT clock_timestamp()'):
+            result['payment_url']=GPB.hosted_url(old['id'])
+        db.commit();return result
+    db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',updated_at=clock_timestamp()
+        WHERE identity_key=:identity AND state='AWAITING' AND bank_token IS NULL AND expires_at<=clock_timestamp()"""),{'identity':identity})
+    existing=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+      WHERE identity_key=:identity AND booking_id IS NULL AND bundle_id IS NULL AND state IN ('AWAITING','RELEASE_PENDING','REVIEW')
+      ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",identity=identity)
+    if existing:
+        result=gpb_visible(existing)
+        if existing['state']=='AWAITING' and not existing['bank_token'] and existing['draft_kind']==kind and existing['draft']==draft and existing['amount_minor']==body.expected_amount_minor and (body.expected_cancellation_hours is None or cancellation_seconds(body.expected_cancellation_hours)==existing['cancellation_seconds']):
+            result['payment_url']=GPB.hosted_url(existing['id'])
+        db.commit();return result
+    try:
+        if body.expected_amount_minor>0:GPB.check_permissions()
+        amount,host=gpb_quote_draft(db,u,kind,draft)
+        if amount!=body.expected_amount_minor:fail('Стоимость изменилась. Обновите страницу оформления и проверьте сумму.',409)
+        seconds=cancellation_seconds(booking_cancel_hours(db,host))
+        if body.expected_cancellation_hours is not None and cancellation_seconds(body.expected_cancellation_hours)!=seconds:
+            fail('Срок отмены изменился. Обновите страницу оформления и проверьте условия.',409)
+        if amount==0:
+            target=gpb_create_target(db,u,kind,draft,0,host,background_tasks,commit=True)
+            return {'status':'FREE',**target}
+        order_id=secrets.token_hex(16)
+        p=row(db,"""INSERT INTO dorm_booking.gpb_payment_orders
+          (id,owner_user_id,organization_id,host_organization_id,identity_key,request_id,draft_kind,draft,amount_minor,cancellation_seconds,next_attempt_at)
+          VALUES(:id,:uid,:org,:host,:identity,:req,:kind,CAST(:draft AS jsonb),:amount,:seconds,clock_timestamp()+interval '15 minutes')
+          RETURNING *""",id=order_id,uid=u['id'],org=u['organization_id'],host=host,identity=identity,
+          req=body.request_id,kind=kind,draft=json.dumps(draft,ensure_ascii=False),amount=amount,seconds=seconds)
+        db.commit();return {**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
+    except HTTPException:
+        db.rollback();raise
+    except BankError:
+        db.rollback();fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
+    except SQLAlchemyError as exc:
+        db.rollback();raise wrap_db_error(exc)
+
+
+@app.get('/api/payments/gpb/{order_id}')
+def gpb_payment_status(order_id:str,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT','GUEST');gpb_require_enabled()
+    if not ORDER_RE.fullmatch(order_id):fail('Платёж не найден',404)
+    p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND identity_key=:identity",id=order_id,identity=gpb_identity(u))
+    if not p:fail('Платёж не найден',404)
+    return gpb_visible(p)
+
+
+def gpb_xml(kind,ok,description='OK',order=None):
+    import xml.etree.ElementTree as ET
+    root=ET.Element(kind)
+    result=ET.SubElement(root,'result')
+    ET.SubElement(result,'code').text='1' if ok else '2'
+    ET.SubElement(result,'desc').text=description
+    if ok and order is not None:
+        ET.SubElement(root,'merchant-trx').text=order['id']
+        purchase=ET.SubElement(root,'purchase')
+        ET.SubElement(purchase,'shortDesc').text='Бронирование места'
+        ET.SubElement(purchase,'longDesc').text='Бронирование места в общежитии'
+        account=ET.SubElement(purchase,'account-amount')
+        ET.SubElement(account,'id').text=GPB.account
+        ET.SubElement(account,'amount').text=str(order['amount_minor'])
+        ET.SubElement(account,'currency').text='643'
+        ET.SubElement(account,'exponent').text='2'
+    return Response(content=ET.tostring(root,encoding='utf-8',xml_declaration=True),
+                    media_type='application/xml',headers={'Cache-Control':'no-store'})
+
+
+def gpb_basic_valid(request):
+    if not GPB.callback_user:return True
+    expected='Basic '+base64.b64encode((GPB.callback_user+':'+GPB.callback_password).encode()).decode()
+    return hmac.compare_digest(request.headers.get('authorization',''),expected)
+
+
+def gpb_callback_fields(request):
+    # No raw callback body, masked card, signature or query is recorded.
+    q=request.query_params
+    for key in ('o.order_id','merch_id','trx_id'):
+        if len(q.getlist(key))!=1:return None
+    oid,merchant,token=q.get('o.order_id'),q.get('merch_id'),q.get('trx_id')
+    if not (gpb_basic_valid(request) and ORDER_RE.fullmatch(oid or '') and
+            hmac.compare_digest(merchant or '',GPB.merchant) and TOKEN_RE.fullmatch(token or '')):
+        return None
+    return oid,token
+
+
+@app.get('/gpb/checkAvail.html',include_in_schema=False)
+@app.get('/api/gpb/checkAvail.html',include_in_schema=False)
+def gpb_check_available(request:Request,db:Session=Depends(db_session)):
+    kind='payment-avail-response'
+    if not GPB.enabled:return gpb_xml(kind,False,'Unavailable')
+    args=gpb_callback_fields(request)
+    if not args:return gpb_xml(kind,False,'Invalid request')
+    oid,token=args
+    try:
+        p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id FOR UPDATE",id=oid)
+        if not p or p['state']!='AWAITING' or p['expires_at']<=scalar(db,'SELECT clock_timestamp()') or p['bank_token'] not in (None,token):
+            return gpb_xml(kind,False,'Order unavailable')
+        if p['bank_token']==token:
+            return gpb_xml(kind,True,order=p)
+        user=gpb_user(db,p)
+        if not user:return gpb_xml(kind,False,'Order unavailable')
+        # Recheck all server-side booking conditions and price, never read amount
+        # or bed identifiers from the browser or the callback.
+        amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'])
+        if amount!=p['amount_minor'] or host!=p['host_organization_id']:
+            return gpb_xml(kind,False,'Price or provider changed')
+        db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET bank_token=:token,
+            updated_at=clock_timestamp(),next_attempt_at=clock_timestamp() WHERE id=:id"""),{'token':token,'id':oid})
+        db.commit();return gpb_xml(kind,True,order=p)
+    except (HTTPException,SQLAlchemyError,ValueError):
+        db.rollback();return gpb_xml(kind,False,'Order unavailable')
+
+
+@app.get('/gpb/paymentReg.html',include_in_schema=False)
+@app.get('/api/gpb/paymentReg.html',include_in_schema=False)
+def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
+    kind='register-payment-response'
+    if not GPB.enabled:return gpb_xml(kind,False,'Unavailable')
+    args=gpb_callback_fields(request)
+    if not args:return gpb_xml(kind,False,'Invalid request')
+    oid,token=args
+    try:
+        p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
+        if not p:return gpb_xml(kind,False,'Unknown transaction')
+        # result_code is intentionally never trusted. Wake durable reconciliation.
+        if p['state']=='AWAITING':
+            db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET next_attempt_at=clock_timestamp() WHERE id=:id"),{'id':oid})
+        db.commit()
+        # No signature key was provided. RP is merely a wake-up signal. Acknowledge
+        # only after the authenticated history query durably records the outcome.
+        return gpb_xml(kind,p['state']!='AWAITING',
+                       'OK' if p['state']!='AWAITING' else 'Checking transaction')
+    except SQLAlchemyError:
+        db.rollback();return gpb_xml(kind,False,'Temporary unavailable')
+
+
+def gpb_update(db,p,state,error=None,**values):
+    # Only the fixed transition fields below may be changed; no dynamic client input.
+    allowed={'authorized_at','capture_due_at','booking_id','bundle_id'}
+    if set(values)-allowed:raise ValueError('Invalid payment transition')
+    fields=', '.join(f'{name}=:{name}' for name in values)
+    db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET state=:state,last_error=:error,updated_at=clock_timestamp(),"
+                    "next_attempt_at=CASE WHEN :state='HELD' THEN COALESCE(CAST(:due AS timestamptz),capture_due_at) ELSE clock_timestamp() END"
+                    +(', '+fields if fields else '')+" WHERE id=:id"),
+               {'state':state,'error':error,'id':p['id'],'due':values.get('capture_due_at'),**values})
+
+
+def gpb_retry(db,p,code='BANK_PENDING'):
+    db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET attempts=attempts+1,
+        next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(120,5+10*LEAST(attempts,12))),
+        last_error=:code,updated_at=clock_timestamp() WHERE id=:id"""),{'code':code,'id':p['id']})
+
+
+def gpb_authorization_time(details,now):
+    try:
+        value=datetime.fromtimestamp(int(details['finishedAt'])/1000,tz=timezone.utc)
+        if abs((now-value).total_seconds())<86400*7 and value<=now+timedelta(minutes=2):return min(now,value)
+    except (ValueError,TypeError,KeyError,OverflowError,OSError):pass
+    return now
+
+
+def gpb_reconcile_order(db,p):
+    # The caller locks this order with FOR UPDATE SKIP LOCKED. All writes, including
+    # the link to the booking and its outbox event, are committed atomically.
+    now=scalar(db,'SELECT clock_timestamp()')
+    state=p['state']
+    if state=='HELD':
+        # Durable capture claim BEFORE any external capture request.
+        if p['capture_due_at']<=now:gpb_update(db,p,'CAPTURE_PENDING')
+        return
+    if not p['bank_token']:
+        if p['expires_at']<=now:gpb_update(db,p,'FAILED','CHECKOUT_EXPIRED')
+        else:gpb_retry(db,p)
+        return
+    try: details=GPB.history(p['bank_token'])
+    except BankError as exc:gpb_retry(db,p,str(exc)[:80]);return
+    if not GPB.matching(details,p):
+        # A forged callback or unrelated transaction can never authorize a booking.
+        gpb_retry(db,p,'BANK_IDENTITY_UNVERIFIED');return
+    outcome=bank_outcome(details)
+    if state in ('AWAITING','RELEASE_PENDING') and (full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED'):
+        gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
+    if outcome in ('HELD','CAPTURED') and not GPB.matching_amount(details,p):
+        gpb_update(db,p,'REVIEW','AMOUNT_OR_CURRENCY_MISMATCH');return
+    if state=='AWAITING':
+        if outcome=='FAILED':gpb_update(db,p,'FAILED','BANK_DECLINED');return
+        if outcome=='RELEASED' or full_release_confirmed(details,p['amount_minor']):
+            gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
+        if outcome=='CAPTURED':
+            # Unexpected one-stage debit: never treat it as a valid hold. Compensate
+            # using the bank's refund endpoint, not normal capture or a booking.
+            gpb_update(db,p,'RELEASE_PENDING','UNEXPECTED_ONE_STAGE');return
+        if outcome!='HELD':gpb_retry(db,p);return
+        at=gpb_authorization_time(details,now)
+        if p['expires_at']<=now:
+            gpb_update(db,p,'RELEASE_PENDING','CHECKOUT_EXPIRED_AFTER_HOLD',authorized_at=at);return
+        user=gpb_user(db,p)
+        if not user or gpb_identity(user)!=p['identity_key']:
+            gpb_update(db,p,'RELEASE_PENDING','OWNER_UNAVAILABLE',authorized_at=at);return
+        try:
+            with db.begin_nested():
+                target=gpb_create_target(db,user,p['draft_kind'],p['draft'],p['amount_minor'],p['host_organization_id'],commit=False)
+                gpb_update(db,p,'HELD',authorized_at=at,capture_due_at=at+timedelta(seconds=p['cancellation_seconds']),**target)
+        except HTTPException as exc:
+            if exc.status_code>=500:gpb_retry(db,p,'BOOKING_TEMPORARILY_UNAVAILABLE')
+            else:gpb_update(db,p,'RELEASE_PENDING','BOOKING_UNAVAILABLE',authorized_at=at)
+        except SQLAlchemyError:
+            gpb_retry(db,p,'BOOKING_TEMPORARILY_UNAVAILABLE')
+        return
+    if state=='CAPTURE_PENDING':
+        if outcome=='CAPTURED':
+            if full_release_confirmed(details,p['amount_minor']):gpb_update(db,p,'REVIEW','BANK_ALREADY_REVERSED')
+            else:gpb_update(db,p,'CAPTURED')
+            return
+        if outcome!='HELD':
+            if outcome in ('FAILED','RELEASED'):gpb_update(db,p,'REVIEW','HOLD_NOT_AVAILABLE')
+            else:gpb_retry(db,p)
+            return
+        try:
+            # Same transaction token; always read authoritative state before
+            # retrying completion if a previous request timed out.
+            result=GPB.capture(p['bank_token'],p['amount_minor'])
+            if bank_outcome(result)=='CAPTURED' and GPB.matching(result,p) and GPB.matching_amount(result,p):
+                gpb_update(db,p,'CAPTURED')
+            else:gpb_retry(db,p,'CAPTURE_CONFIRMATION_PENDING')
+        except BankError as exc:gpb_retry(db,p,str(exc)[:80])
+        return
+    if state=='RELEASE_PENDING':
+        if full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED':
+            gpb_update(db,p,'RELEASED');return
+        if outcome not in ('HELD','CAPTURED'):
+            # A timeout alone is not proof that the bank lifted authorization.
+            if outcome=='FAILED':gpb_update(db,p,'REVIEW','RELEASE_NEEDS_RECONCILIATION')
+            else:gpb_retry(db,p)
+            return
+        try:
+            result=GPB.release(p['bank_token'],p['amount_minor'],p['id'])
+            if result.get('status')=='SUCCESS' and result.get('action') in ('REVERSAL','REFUND'):
+                gpb_update(db,p,'RELEASED')
+            else:gpb_retry(db,p,'RELEASE_CONFIRMATION_PENDING')
+        except BankError as exc:gpb_retry(db,p,str(exc)[:80])
+
+
+class GPBCallbackAccessFilter(logging.Filter):
+    def filter(self,record):
+        args=record.args
+        if isinstance(args,tuple) and len(args)>=3 and isinstance(args[2],str):
+            path=args[2].split('?',1)[0]
+            if path in ('/gpb/checkAvail.html','/gpb/paymentReg.html','/api/gpb/checkAvail.html','/api/gpb/paymentReg.html'):
+                # Uvicorn uses this tuple to format request lines.
+                record.args=(*args[:2],path,*args[3:])
+        return True
+
+
+_gpb_worker_stop=None
+@app.on_event('startup')
+def start_gpb_payment_worker():
+    import threading
+    global _gpb_worker_stop
+    logging.getLogger('uvicorn.access').addFilter(GPBCallbackAccessFilter())
+    if not GPB.enabled:return
+    _gpb_worker_stop=threading.Event()
+    stop=_gpb_worker_stop
+    def loop():
+        global engine
+        while not stop.wait(5):
+            try:
+                if engine is None:engine=create_engine(DATABASE_URL,pool_pre_ping=True,future=True)
+                # Multiple app instances are safe: the row lock serializes each
+                # operation, and a claimed capture survives process termination.
+                for _ in range(10):
+                    if stop.is_set():break
+                    with Session(engine) as db:
+                        p=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+                          WHERE state IN ('AWAITING','HELD','CAPTURE_PENDING','RELEASE_PENDING')
+                          AND next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,id
+                          LIMIT 1 FOR UPDATE SKIP LOCKED""")
+                        if not p:break
+                        gpb_reconcile_order(db,p);db.commit()
+            except Exception as exc:
+                # Do NOT log bank tokens, raw responses, SQL params or secrets.
+                logger.warning('GPB payment reconciliation will retry (%s)',type(exc).__name__)
+    threading.Thread(target=loop,name='gpb-payment-worker',daemon=True).start()
+
+@app.on_event('shutdown')
+def stop_gpb_payment_worker():
+    if _gpb_worker_stop is not None:_gpb_worker_stop.set()
+
+
+@app.get('/api/admin/payments/gpb')
+def gpb_admin_payments(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u);gpb_require_enabled()
+    return rows(db,"""SELECT id,booking_id,bundle_id,organization_id,host_organization_id,amount_minor,state,last_error,created_at,authorized_at,capture_due_at,updated_at
+        FROM dorm_booking.gpb_payment_orders WHERE organization_id=:org OR host_organization_id=:org ORDER BY created_at DESC LIMIT 200""",org=oid)
 
 
 class NewBlock(BaseModel):
@@ -11154,6 +14056,10 @@ class NewBlock(BaseModel):
 
 @app.post('/api/admin/blocks')
 def add_block(body: NewBlock,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    return _add_block(body,db,u)
+
+
+def _add_block(body:NewBlock,db:Session,u:dict,*,commit=True):
     oid=org_admin(u)
     building = row(db, """SELECT b.building_layout FROM dorm_booking.buildings b
           JOIN dorm_booking.floors f ON f.building_id=b.id AND f.organization_id=b.organization_id
@@ -11176,7 +14082,7 @@ def add_block(body: NewBlock,db:Session=Depends(db_session),u:dict=Depends(curre
             code='SYS_BLOCK_'+secrets.token_hex(10).upper()
         db.execute(text('UPDATE dorm_booking.blocks SET code=:code WHERE id=:id'),{'code':code,'id':bid})
         log(db,u,'BLOCK_CREATED','blocks',bid)
-        db.commit()
+        if commit: db.commit()
         return {'id':bid}
     except SQLAlchemyError as e:
         db.rollback()
@@ -11190,17 +14096,20 @@ class BookingRulesSettings(BaseModel):
     guest_max_days: int = Field(ge=1, le=365)
     budget_requires_study_end: bool = False
     require_student_dormitory_assignment: Optional[bool] = None
+    booking_offset_enabled: Optional[bool] = None
+    booking_offset_percent: Optional[Decimal] = Field(default=None,ge=0,le=100,max_digits=5,decimal_places=2)
+    cancellation_hours: Optional[Decimal] = Field(default=None,ge=MIN_CANCELLATION_HOURS,le=MAX_CANCELLATION_HOURS,max_digits=5,decimal_places=2)
 
 
 @app.get('/api/admin/booking-rules')
 def admin_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
     value=row(db, """SELECT start_min_days,start_max_days,paid_max_months,
-        guest_max_days,budget_requires_study_end,require_student_dormitory_assignment FROM dorm_booking.booking_rules
+        guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours FROM dorm_booking.booking_rules
         WHERE organization_id=:org""",org=oid)
-    return {'configured':value is not None,
+    return {'configured':value is not None,'max_cancellation_hours':MAX_CANCELLATION_HOURS,
             **(value or dict(start_min_days=1,start_max_days=7,paid_max_months=12,
-                              guest_max_days=7,budget_requires_study_end=False,require_student_dormitory_assignment=False))}
+                              guest_max_days=7,budget_requires_study_end=False,require_student_dormitory_assignment=False,booking_offset_enabled=False,booking_offset_percent=0,cancellation_hours=DEFAULT_CANCELLATION_HOURS))}
 
 
 @app.put('/api/admin/booking-rules')
@@ -11224,21 +14133,28 @@ def admin_update_booking_rules(body:BookingRulesSettings,
             WHERE organization_id=:org AND status='ACTIVE' AND settlement_category IS NULL""", org=oid) or 0
         if missing_buildings:
             fail(f'Нельзя включить ограничение поселения: у {missing_buildings} активных общежитий не указана категория заселения. Сначала заполните её в карточках общежитий.', 409)
+    if body.booking_offset_enabled is True and body.booking_offset_percent is None:
+        fail('Укажите процент взаимозачёта',422)
+    if body.booking_offset_enabled is True and not scalar(db,"SELECT 1 FROM dorm_booking.organizations WHERE id=:org AND organization_type='UNIVERSITY'",org=oid):
+        fail('Взаимозачёт доступен только для ВУЗов',422)
     try:
         db.execute(text("""INSERT INTO dorm_booking.booking_rules
           (organization_id,start_min_days,start_max_days,paid_max_months,
-           guest_max_days,budget_requires_study_end,require_student_dormitory_assignment)
-          VALUES(:org,:min,:max,:months,:days,:study,:placement)
+           guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours)
+          VALUES(:org,:min,:max,:months,:days,:study,:placement,COALESCE(:offset_enabled,false),COALESCE(:offset_percent,0),COALESCE(:cancel_hours,24))
           ON CONFLICT (organization_id) DO UPDATE SET
           start_min_days=EXCLUDED.start_min_days,
           start_max_days=EXCLUDED.start_max_days,
           paid_max_months=EXCLUDED.paid_max_months,
           guest_max_days=EXCLUDED.guest_max_days,
           budget_requires_study_end=EXCLUDED.budget_requires_study_end,
-          require_student_dormitory_assignment=EXCLUDED.require_student_dormitory_assignment"""),
+          require_student_dormitory_assignment=EXCLUDED.require_student_dormitory_assignment,
+          booking_offset_enabled=COALESCE(:offset_enabled,booking_rules.booking_offset_enabled),
+          booking_offset_percent=COALESCE(:offset_percent,booking_rules.booking_offset_percent),
+          cancellation_hours=COALESCE(:cancel_hours,booking_rules.cancellation_hours)"""),
           {'org':oid,'min':body.start_min_days,'max':body.start_max_days,
            'months':body.paid_max_months,'days':body.guest_max_days,
-           'study':body.budget_requires_study_end,'placement':require_placement})
+           'study':body.budget_requires_study_end,'placement':require_placement,'offset_enabled':body.booking_offset_enabled,'offset_percent':body.booking_offset_percent,'cancel_hours':body.cancellation_hours})
         log(db,u,'BOOKING_RULES_UPDATED','booking_rules',oid)
         db.commit()
         return {'ok':True}
@@ -11743,6 +14659,518 @@ def guest_accesses_mine(db: Session = Depends(db_session), u: dict = Depends(cur
 
 import roommates
 roommates.register(app, db_session, current_user)
+
+
+class OneCHierarchyIn(BaseModel):
+    building_name: str = Field(min_length=1,max_length=200)
+    floor_number: int
+    block_name: Optional[str] = Field(default=None,max_length=150)
+    room_number: str = Field(min_length=1,max_length=100)
+    category_id: Optional[int] = Field(default=None,gt=0)
+    capacity: Optional[int] = Field(default=None,ge=1,le=50)
+    address: str = Field(default='',max_length=500)
+    district: str = Field(default='',max_length=200)
+    latitude: Optional[float] = Field(default=None,ge=-90,le=90)
+    longitude: Optional[float] = Field(default=None,ge=-180,le=180)
+    settlement_category: Optional[str] = None
+    building_layout: Literal['CORRIDOR','BLOCK','APARTMENT','MIXED'] = 'MIXED'
+
+
+class OneCCreateHierarchyBedIn(BaseModel):
+    hierarchy: OneCHierarchyIn
+    bed_number: str = Field(min_length=1,max_length=64)
+    gender_policy: Literal['ANY','MALE','FEMALE'] = 'ANY'
+
+
+@app.get('/api/admin/onec/inventory-hierarchy')
+def onec_inventory_hierarchy(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    return {
+        'buildings':rows(db,"SELECT id,name,building_layout,status,address,district,latitude,longitude,settlement_category FROM dorm_booking.buildings WHERE organization_id=:o ORDER BY name,id",o=oid),
+        'floors':rows(db,"SELECT id,building_id,floor_number,status FROM dorm_booking.floors WHERE organization_id=:o ORDER BY floor_number,id",o=oid),
+        'blocks':rows(db,"SELECT id,building_id,floor_id,name,status FROM dorm_booking.blocks WHERE organization_id=:o ORDER BY name,id",o=oid),
+        'categories':rows(db,"SELECT id,name FROM dorm_booking.comfort_categories WHERE organization_id=:o AND is_active ORDER BY name,id",o=oid),
+        'settlement_category_required':student_dormitory_assignment_required(db,oid),
+    }
+
+
+def _onec_unique_match(db,query,**params):
+    matches=rows(db,query,**params)
+    if len(matches)>1:
+        fail('Найдено несколько объектов с таким названием. Выберите существующую комнату по ID.',409)
+    return matches[0] if matches else None
+
+
+def _onec_resolve_room(db, u, oid, h):
+    building_name=h.building_name.strip(); room_number=h.room_number.strip(); block_name=(h.block_name or '').strip()
+    if not building_name or not room_number: fail('Укажите общежитие и комнату',422)
+    building=_onec_unique_match(db,"SELECT id,status,address,district,latitude,longitude,settlement_category FROM dorm_booking.buildings WHERE organization_id=:o AND lower(trim(name))=lower(:n) FOR UPDATE",o=oid,n=building_name)
+    if building and building['status']=='ARCHIVED': fail('Здание выведено из эксплуатации',409)
+    bid=building['id'] if building else _add_building(NewBuilding(name=building_name,address=h.address,district=h.district,latitude=h.latitude,longitude=h.longitude,building_layout=h.building_layout,settlement_category=h.settlement_category),db,u,commit=False)['id']
+    # Complete an incomplete existing building in the same form, without overwriting
+    # previously saved real location metadata.
+    if building:
+        updates={'address':building.get('address') or h.address,'district':building.get('district') or h.district,
+                 'latitude':building.get('latitude') if building.get('latitude') is not None else h.latitude,
+                 'longitude':building.get('longitude') if building.get('longitude') is not None else h.longitude,
+                 'settlement_category':building.get('settlement_category') or h.settlement_category}
+        if any(updates[k]!=building.get(k) for k in updates):
+            if updates['settlement_category']:
+                updates['settlement_category']=resolve_building_settlement_category(updates['settlement_category'],student_dormitory_assignment_required(db,oid))
+            db.execute(text("""UPDATE dorm_booking.buildings SET address=:address,district=:district,latitude=:latitude,
+                longitude=:longitude,settlement_category=:settlement_category WHERE id=:id AND organization_id=:org"""),
+                {**updates,'id':bid,'org':oid})
+    floor=_onec_unique_match(db,"SELECT id,status FROM dorm_booking.floors WHERE organization_id=:o AND building_id=:b AND floor_number=:n FOR UPDATE",o=oid,b=bid,n=h.floor_number)
+    if floor and floor['status']=='ARCHIVED': fail('Этаж выведен из эксплуатации',409)
+    fid=floor['id'] if floor else _add_floor(NewFloor(building_id=bid,floor_number=h.floor_number),db,u,commit=False)['id']
+    blid=None
+    if block_name:
+        block=_onec_unique_match(db,"SELECT id,status FROM dorm_booking.blocks WHERE organization_id=:o AND floor_id=:f AND lower(trim(name))=lower(:n) FOR UPDATE",o=oid,f=fid,n=block_name)
+        if block and block['status']=='ARCHIVED': fail('Блок выведен из эксплуатации',409)
+        blid=block['id'] if block else _add_block(NewBlock(building_id=bid,floor_id=fid,name=block_name),db,u,commit=False)['id']
+    room=_onec_unique_match(db,"""SELECT id,status,capacity,comfort_category_id FROM dorm_booking.rooms WHERE organization_id=:o AND floor_id=:f AND block_id IS NOT DISTINCT FROM CAST(:bl AS bigint) AND lower(trim(room_number))=lower(:n) FOR UPDATE""",o=oid,f=fid,bl=blid,n=room_number)
+    if room:
+        if room['status']=='ARCHIVED': fail('Комната выведена из эксплуатации',409)
+        rid=room['id']
+    else:
+        if not h.category_id or not h.capacity: fail('Для новой комнаты укажите вместимость и категорию комфортности',422)
+        if not scalar(db,"SELECT 1 FROM dorm_booking.comfort_categories WHERE organization_id=:o AND id=:c AND is_active",o=oid,c=h.category_id): fail('Выберите активную категорию комфортности',422)
+        rid=_add_room(NewRoom(building_id=bid,floor_id=fid,block_id=blid,category_id=h.category_id,room_number=room_number,capacity=h.capacity),db,u,commit=False)['id']
+    return rid
+
+
+
+def _onec_activate_room_hierarchy(db,u,oid,room_id):
+    """An entered bed implies its physical hierarchy is in service.
+    Existing archived parents and invalid mandatory attributes are not bypassed.
+    """
+    item=row(db,"""SELECT r.id,r.building_id,r.floor_id,r.block_id,r.status AS room_status,
+         r.comfort_category_id,cc.is_active AS category_active,
+         bu.status AS building_status,bu.address,bu.district,bu.latitude,bu.longitude,bu.settlement_category,
+         f.status AS floor_status,bl.status AS block_status
+        FROM dorm_booking.rooms r JOIN dorm_booking.buildings bu ON bu.id=r.building_id AND bu.organization_id=r.organization_id
+        JOIN dorm_booking.floors f ON f.id=r.floor_id AND f.organization_id=r.organization_id
+        LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id AND bl.organization_id=r.organization_id
+        LEFT JOIN dorm_booking.comfort_categories cc ON cc.id=r.comfort_category_id AND cc.organization_id=r.organization_id
+        WHERE r.id=:id AND r.organization_id=:org FOR UPDATE OF r,bu,f""",id=room_id,org=oid)
+    if not item: fail('Комната не найдена в вашей организации',404)
+    if any(item.get(k)=='ARCHIVED' for k in ('building_status','floor_status','block_status','room_status')):
+        fail('Родительский объект выведен из эксплуатации',409)
+    errors=building_location_errors(item)
+    if student_dormitory_assignment_required(db,oid) and not item['settlement_category']:
+        errors.append('Укажите категорию заселения общежития')
+    if not item['comfort_category_id'] or not item['category_active']:
+        errors.append('Назначьте комнате активную категорию комфортности')
+    if errors:
+        fail('Для ввода в эксплуатацию заполните обязательные характеристики: '+ '; '.join(errors),409)
+    for table,object_id,status in (
+        ('buildings',item['building_id'],item['building_status']),
+        ('floors',item['floor_id'],item['floor_status']),
+        ('blocks',item['block_id'],item['block_status']),
+        ('rooms',item['id'],item['room_status'])):
+        if object_id is not None and status!='ACTIVE':
+            # 1C can fill a physical block room by room; upper capacity, gender and
+            # location constraints still apply in PostgreSQL.
+            db.execute(text(f"UPDATE dorm_booking.{table} SET status='ACTIVE' WHERE id=:id AND organization_id=:org"),
+                {'id':object_id,'org':oid})
+            log(db,u,'ONEC_STRUCTURE_ACTIVATED',table,object_id,details={'room_id':room_id})
+
+
+def _onec_try_publish_bed(db,u,oid,bed_id,*,room_id=None):
+    # In-service and bookable remain separate. Publish only when ordinary
+    # availability/tariff validation and the original DB procedure allow it.
+    status=scalar(db,'SELECT status FROM dorm_booking.beds WHERE id=:id AND organization_id=:org',id=bed_id,org=oid)
+    if status=='ACTIVE':return {'published':True,'publication_errors':[]}
+    if status=='ARCHIVED':return {'published':False,'publication_errors':['Место выведено из эксплуатации']}
+    # Legacy draft beds created before v12.1.2 can also be completed by
+    # assigning a tariff. Keep the valid tariff even if the older hierarchy
+    # lacks required physical metadata.
+    if room_id is not None:
+        try:
+            with db.begin_nested():
+                _onec_activate_room_hierarchy(db,u,oid,room_id)
+        except HTTPException as exc:
+            return {'published':False,'publication_errors':[str(exc.detail)]}
+        except SQLAlchemyError as exc:
+            return {'published':False,'publication_errors':[str(wrap_db_error(exc).detail)]}
+    errors=bed_publication_errors(db,oid,[bed_id])
+    if not errors:
+        try:
+            with db.begin_nested():
+                scalar(db,'SELECT dorm_booking.set_bed_publication(:bid,:actor,:publish)',bid=bed_id,actor=u['id'],publish=True)
+                log(db,u,'BEDS_PUBLISHED','beds',bed_id,details={'source':'onec','automatic':True})
+            return {'published':True,'publication_errors':[]}
+        except SQLAlchemyError as exc:
+            errors=[str(wrap_db_error(exc).detail)]
+    return {'published':False,'publication_errors':errors}
+
+
+@app.post('/api/admin/onec/beds/create-room')
+def onec_create_bed_in_room(body:NewBed,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    if not (body.bed_number or '').strip():fail('Укажите номер койко-места',422)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"),{'org':oid})
+        _onec_activate_room_hierarchy(db,u,oid,body.room_id)
+        if scalar(db,"SELECT 1 FROM dorm_booking.beds WHERE organization_id=:o AND room_id=:r AND lower(trim(bed_number))=lower(:n)",o=oid,r=body.room_id,n=body.bed_number.strip()):
+            fail('Койко-место с таким номером уже существует в комнате',409)
+        result=_add_bed(body,db,u,commit=False)
+        db.commit();return result
+    except HTTPException:
+        db.rollback();raise
+    except SQLAlchemyError as exc:
+        db.rollback();raise wrap_db_error(exc)
+
+
+class OneCBedOperationIn(BaseModel):
+    action: Literal['ARCHIVE','RESTORE']
+
+
+@app.post('/api/admin/onec/beds/{bed_id}/operation')
+def onec_bed_operation(bed_id:int,body:OneCBedOperationIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    if body.action=='ARCHIVE':
+        return direct_bed_publication(PublishRequest(bed_ids=[bed_id],action='ARCHIVE'),db,u)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"),{'org':oid})
+        bed=row(db,'SELECT id,room_id,status FROM dorm_booking.beds WHERE id=:id AND organization_id=:org FOR UPDATE',id=bed_id,org=oid)
+        if not bed:fail('Койко-место не найдено',404)
+        if bed['status']!='ARCHIVED':fail('Место уже находится в эксплуатации',409)
+        _onec_activate_room_hierarchy(db,u,oid,bed['room_id'])
+        db.execute(text("UPDATE dorm_booking.beds SET status='INACTIVE' WHERE id=:id AND organization_id=:org"),{'id':bed_id,'org':oid})
+        log(db,u,'BEDS_RESTORED','beds',bed_id,details={'source':'onec'})
+        publication=_onec_try_publish_bed(db,u,oid,bed_id)
+        db.commit()
+        return {'ok':True,**publication}
+    except HTTPException:
+        db.rollback();raise
+    except SQLAlchemyError as exc:
+        db.rollback();raise wrap_db_error(exc)
+
+@app.post('/api/admin/onec/beds/create-hierarchy')
+def onec_create_hierarchy_bed(body:OneCCreateHierarchyBedIn,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u); h=body.hierarchy
+    building_name=h.building_name.strip(); room_number=h.room_number.strip(); block_name=(h.block_name or '').strip()
+    if not building_name or not room_number or not body.bed_number.strip():
+        fail('Укажите общежитие, комнату и номер койко-места',422)
+    try:
+        # Serialize concurrent connector creation within the organization.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"),{'org':oid})
+        rid=_onec_resolve_room(db,u,oid,h)
+        _onec_activate_room_hierarchy(db,u,oid,rid)
+        if scalar(db,"SELECT 1 FROM dorm_booking.beds WHERE organization_id=:o AND room_id=:r AND lower(trim(bed_number))=lower(:n)",o=oid,r=rid,n=body.bed_number.strip()):
+            fail('Койко-место с таким номером уже существует в комнате',409)
+        result=_add_bed(NewBed(room_id=rid,bed_number=body.bed_number,gender_policy=body.gender_policy),db,u,commit=False)
+        db.commit()
+        return result
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as exc:
+        db.rollback(); raise wrap_db_error(exc)
+
+
+
+class OneCEditHierarchyBedIn(BedEdit):
+    hierarchy: OneCHierarchyIn
+
+
+@app.put('/api/admin/onec/beds/{bed_id}')
+def onec_edit_hierarchy_bed(bed_id:int, body:OneCEditHierarchyBedIn, db:Session=Depends(db_session), u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    if body.gender_policy not in (None,'ANY','MALE','FEMALE') or not body.bed_number.strip():
+        fail('Укажите корректный номер и ограничение по полу',422)
+    try:
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"),{'org':oid})
+        bed=row(db,"SELECT id,room_id,status FROM dorm_booking.beds WHERE id=:id AND organization_id=:o FOR UPDATE",id=bed_id,o=oid)
+        if not bed: fail('Койко-место не найдено',404)
+        if bed['status']=='ARCHIVED':fail('Сначала введите койко-место в эксплуатацию',409)
+        rid=_onec_resolve_room(db,u,oid,body.hierarchy)
+        target=row(db,"SELECT id,building_id,comfort_category_id,capacity FROM dorm_booking.rooms WHERE id=:r FOR UPDATE",r=rid)
+        category=body.hierarchy.category_id or target['comfort_category_id']
+        capacity=body.hierarchy.capacity or target['capacity']
+        moving=rid!=bed['room_id']
+        shared_change=category!=target['comfort_category_id'] or capacity!=target['capacity']
+        if moving or shared_change:
+            affected=[bed_id]
+            if shared_change:
+                affected=list(set(affected+[r['id'] for r in rows(db,"SELECT id FROM dorm_booking.beds WHERE room_id=:r FOR UPDATE",r=rid)]))
+            if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bed_periods WHERE bed_id=ANY(CAST(:ids AS bigint[])) AND status='ACTIVE' AND check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date)
+                OR EXISTS(SELECT 1 FROM dorm_booking.quota_pool_beds WHERE bed_id=ANY(CAST(:ids AS bigint[])))
+                OR EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE bed_id=ANY(CAST(:ids AS bigint[])))""",ids=affected):
+                fail('Для переноса или изменения общих характеристик сначала освободите затронутые места от действующих периодов, пулов и передач.',409)
+            if moving and scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bed_periods WHERE bed_id=:id)",id=bed_id):
+                fail('Нельзя переносить место с историей проживания: создайте новое место, чтобы сохранить адрес исторических заявок.',409)
+            count=scalar(db,"SELECT count(*) FROM dorm_booking.beds WHERE room_id=:r AND id<>:id",r=rid,id=bed_id)
+            if count+1>capacity: fail('В выбранной комнате недостаточно вместимости',409)
+            if not scalar(db,"SELECT 1 FROM dorm_booking.comfort_categories WHERE id=:c AND organization_id=:o AND is_active",c=category,o=oid):
+                fail('Выберите активную категорию комфортности',422)
+            if shared_change:
+                # Never silently invalidate tariffs of other beds in the room.
+                if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.beds b JOIN dorm_booking.bed_tariff_links l ON l.bed_id=b.id
+                    JOIN dorm_booking.tariffs t ON t.id=l.tariff_id WHERE b.room_id=:r AND b.id<>:id
+                    AND (t.comfort_category_id IS DISTINCT FROM :c OR t.room_capacity<>:cap))""",r=rid,id=bed_id,c=category,cap=capacity):
+                    fail('У других мест комнаты есть несовместимые тарифы. Сначала снимите эти тарифы.',409)
+                # The room tariff guard also checks the edited bed; detach its old links before modifying shared characteristics.
+                if not moving: replace_inventory_tariffs(db,'bed',bed_id,oid,[])
+                db.execute(text("UPDATE dorm_booking.rooms SET comfort_category_id=:c,capacity=:cap WHERE id=:r"),{'c':category,'cap':capacity,'r':rid})
+        if scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.beds WHERE room_id=:r AND id<>:id AND lower(trim(bed_number))=lower(:n))",r=rid,id=bed_id,n=body.bed_number.strip()):
+            fail('В выбранной комнате уже есть место с таким номером',409)
+        ids=body.tariff_ids if body.tariff_ids is not None else ([body.tariff_id] if body.tariff_id else [])
+        if ids: ids=validate_assigned_tariffs(db,oid,target['building_id'],category,capacity,ids)
+        # Draft after structural changes; publication should be revalidated.
+        replace_inventory_tariffs(db,'bed',bed_id,oid,[])
+        db.execute(text("""UPDATE dorm_booking.beds SET room_id=:r,bed_number=:n,
+            gender_policy=COALESCE(:g,gender_policy_declared),tariff_id=:t,
+            status=CASE WHEN :draft AND status='ACTIVE' THEN 'DRAFT' ELSE status END
+            WHERE id=:id AND organization_id=:o"""),{'r':rid,'n':body.bed_number.strip(),'g':body.gender_policy,'t':ids[0] if ids else None,'draft':moving or shared_change or not ids,'id':bed_id,'o':oid})
+        replace_inventory_tariffs(db,'bed',bed_id,oid,ids)
+        log(db,u,'ONEC_BED_EDITED','beds',bed_id,details={'room_id':rid,'tariff_ids':ids})
+        _onec_activate_room_hierarchy(db,u,oid,rid)
+        publication=_onec_try_publish_bed(db,u,oid,bed_id) if ids else {'published':False,'publication_errors':['Назначьте активный совместимый тариф']}
+        db.commit(); return {'ok':True,'id':bed_id,**publication}
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as exc:
+        db.rollback(); raise wrap_db_error(exc)
+
+
+class OneCSettlementIn(BaseModel):
+    login: str = Field(min_length=1,max_length=160)
+
+
+def _onec_settlement_candidate(db, oid, bed_id, login, lock=False):
+    login=login.strip().lower()
+    if not login: fail('Введите логин студента',422)
+    if lock:
+        db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':str(oid),'login':login})
+    bed=row(db,"""SELECT b.id,b.status,bu.organization_id,bu.settlement_category,
+        dorm_booking.effective_bed_gender_policy(b.id) AS gender_policy,
+        r.status AS room_status,f.status AS floor_status,bl.status AS block_status,bu.status AS building_status
+        FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+        JOIN dorm_booking.buildings bu ON bu.id=r.building_id JOIN dorm_booking.floors f ON f.id=r.floor_id
+        LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id WHERE b.id=:id AND b.organization_id=:o"""
+        +(" FOR UPDATE OF b" if lock else ""),id=bed_id,o=oid)
+    if not bed: fail('Койко-место не найдено',404)
+    if any(bed.get(k)=='ARCHIVED' for k in ('status','room_status','floor_status','block_status','building_status')):
+        fail('Место или его общежитие выведено из эксплуатации.',409)
+    if scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.quota_pool_beds WHERE bed_id=:id) OR EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE bed_id=:id)",id=bed_id):
+        fail('Место закреплено за пулом или передано другому вузу.',409)
+    restriction=student_restriction(db,{'role':'STUDENT','organization_id':oid,'login':login})
+    if restriction.get('settlement_blocked'):
+        fail('Студенту запрещено поселение: '+restriction.get('message','ограничение в реестре'),409)
+    cards=rows(db,STUDENT_LOGIN_CARDS_SQL.replace("AND role='STUDENT' AND deleted_at IS NULL","AND role='STUDENT' AND status='ACTIVE' AND deleted_at IS NULL"),org=oid,login=login)
+    if not cards: fail('Активный студент с указанным логином не найден.',404)
+    today=datetime.now(ZoneInfo('Europe/Moscow')).date()
+    reasons=[]; candidates=[]
+    for card in cards:
+        policy=student_settlement_policy(db,card)
+        allowed,reason=student_card_building_permission(card,bed,policy,today)
+        if not allowed: reasons.append(reason); continue
+        if policy.get('enabled') and today<policy['start_date']:
+            reasons.append('Назначенный период поселения ещё не начался'); continue
+        computed=student_card_booking_period(db,card,today,policy=policy)
+        if not computed: reasons.append('Не удалось определить допустимый период проживания по карточке студента и правилам вуза'); continue
+        finish=computed[0]
+        candidates.append((finish,card,policy))
+    if not candidates: fail('; '.join(dict.fromkeys(reasons)) or 'Студент не соответствует правилам поселения',409)
+    finish,card,policy=max(candidates,key=lambda x:x[0])
+    args={'bed':bed_id,'start':today,'end':finish,'o':oid,'login':login}
+    if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bed_periods WHERE bed_id=:bed AND status='ACTIVE'
+       AND check_out_date>:start)""",**args):
+        fail('Место занято, забронировано или имеет будущий активный период.',409)
+    if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+        JOIN dorm_booking.users u ON u.id=bk.person_user_id
+        WHERE u.organization_id=:o AND u.role='STUDENT' AND lower(u.login)=lower(:login)
+          AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)
+        OR EXISTS(SELECT 1 FROM dorm_booking.bed_periods p
+        JOIN dorm_booking.users u ON u.id=p.existing_user_id
+        WHERE u.organization_id=:o AND u.role='STUDENT' AND lower(u.login)=lower(:login)
+          AND p.period_type='EXISTING_OCCUPANCY' AND p.status='ACTIVE'
+          AND p.check_in_date>:start AND p.check_in_date<:end)""",**args):
+        fail('У студента уже есть действующая бронь без заселения или будущий период проживания. Используйте её для заселения либо сначала отмените.',409)
+    person={'id':card['id'],'organization_id':oid,'role':'STUDENT','login':login}
+    relocation_count=scalar(db,f"""SELECT count(*) FROM dorm_booking.bed_periods bp
+        LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+        JOIN dorm_booking.users p ON p.id=COALESCE(bp.existing_user_id,bk.person_user_id)
+        WHERE {CURRENT_RESIDENT_IDENTITY_SQL} AND {CURRENT_RESIDENCE_SQL}""",**_residence_identity_params(person))
+    return {'user_id':card['id'],'login':login,'check_in_date':today,'check_out_date':finish,'assigned_start_date':policy.get('start_date'),'relocation_count':int(relocation_count or 0)}
+
+
+
+@app.post('/api/admin/onec/beds/{bed_id}/settlement-check')
+def onec_settlement_check(bed_id:int, body:OneCSettlementIn, db:Session=Depends(db_session), u:dict=Depends(current_user)):
+    return _onec_settlement_candidate(db,org_admin(u),bed_id,body.login)
+
+
+@app.post('/api/admin/onec/beds/{bed_id}/settle')
+def onec_settle(bed_id:int, body:OneCSettlementIn, db:Session=Depends(db_session), u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    try:
+        data=_onec_settlement_candidate(db,oid,bed_id,body.login,lock=True)
+        person={'id':data['user_id'],'organization_id':oid,'login':data['login'],'role':'STUDENT'}
+        relocated=_complete_previous_residences(db,u,person)
+        tariff=row(db,"""SELECT t.amount,t.billing_unit FROM dorm_booking.beds b
+            JOIN dorm_booking.rooms r ON r.id=b.room_id
+            JOIN dorm_booking.users p ON p.id=:uid
+            JOIN dorm_booking.tariffs t ON t.id=dorm_booking.assigned_tariff_id(
+              'EXACT_BED',b.id,b.organization_id,r.building_id,r.comfort_category_id,
+              CAST(r.capacity AS smallint),p.education_basis,p.citizenship_category,:start)
+            WHERE b.id=:bed""",uid=data['user_id'],start=data['check_in_date'],bed=bed_id) or {}
+        period_id=scalar(db,"""INSERT INTO dorm_booking.bed_periods(organization_id,bed_id,check_in_date,check_out_date,period_type,status,existing_user_id,created_by,note,onec_tariff_amount_snapshot,onec_tariff_unit_snapshot)
+          VALUES (:o,:bed,:start,:end,'EXISTING_OCCUPANCY','ACTIVE',:uid,:actor,'1С: поселение без бронирования',:amount,:unit) RETURNING id""",
+          o=oid,bed=bed_id,start=data['check_in_date'],end=data['check_out_date'],uid=data['user_id'],actor=u['id'],
+          amount=tariff.get('amount'),unit=tariff.get('billing_unit'))
+        data['relocation_count']=relocated
+        log(db,u,'ONEC_DIRECT_SETTLEMENT','beds',bed_id,details={'period_id':period_id,'user_id':data['user_id']})
+        db.commit(); return {'ok':True,'period_id':period_id,**data}
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as exc:
+        db.rollback(); raise wrap_db_error(exc)
+
+
+class OneCEvictIn(BaseModel):
+    period_id: int = Field(gt=0)
+
+
+@app.post('/api/admin/onec/beds/{bed_id}/evict')
+def onec_evict(bed_id:int, body:OneCEvictIn, db:Session=Depends(db_session), u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    try:
+        bed=row(db,"SELECT id FROM dorm_booking.beds WHERE id=:id AND organization_id=:o FOR UPDATE",id=bed_id,o=oid)
+        if not bed: fail('Койко-место не найдено',404)
+        if scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE bed_id=:id)",id=bed_id):
+            fail('Место передано другому вузу',409)
+        period=row(db,"""SELECT p.id,p.period_type,bk.id AS booking_id,bk.status AS booking_status,
+            bk.actual_check_in_at,bk.management_organization_id,bk.quota_slot_period_id
+            FROM dorm_booking.bed_periods p LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=p.id
+            WHERE p.id=:p AND p.bed_id=:b AND p.organization_id=:o AND p.status='ACTIVE'
+            AND p.check_in_date<=(now() AT TIME ZONE 'Europe/Moscow')::date
+            AND p.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date FOR UPDATE OF p""",p=body.period_id,b=bed_id,o=oid)
+        if not period or not (period['period_type']=='EXISTING_OCCUPANCY' or (period['booking_status']=='CONFIRMED' and period['actual_check_in_at'] and period['management_organization_id']==oid)):
+            fail('Текущий период проживания изменился или место не занято. Обновите реестр.',409)
+        # Mark only the verified current period. The existing booking release trigger
+        # then completes it without cancellation or a refund, preserving booked dates.
+        db.execute(text("UPDATE dorm_booking.bed_periods SET onec_evicted_at=now() WHERE id=:p AND status='ACTIVE'"),{'p':period['id']})
+        if period['booking_id']:
+            if period['quota_slot_period_id']:
+                db.execute(text("UPDATE dorm_booking.quota_slot_periods SET onec_evicted_at=now() WHERE id=:id AND status='ACTIVE'"),{'id':period['quota_slot_period_id']})
+            if not scalar(db,"UPDATE dorm_booking.bookings SET status='COMPLETED' WHERE id=:id AND status='CONFIRMED' AND actual_check_in_at IS NOT NULL RETURNING id",id=period['booking_id']):
+                fail('Бронирование изменилось. Обновите реестр.',409)
+            if period['quota_slot_period_id']:
+                db.execute(text("UPDATE dorm_booking.quota_slot_periods SET status='COMPLETED' WHERE id=:id AND status='ACTIVE'"),{'id':period['quota_slot_period_id']})
+        db.execute(text("UPDATE dorm_booking.bed_periods SET status='COMPLETED' WHERE id=:p AND status='ACTIVE'"),{'p':period['id']})
+        log(db,u,'ONEC_EVICTION','beds',bed_id,details={'period_id':period['id']})
+        db.commit(); return {'ok':True}
+    except HTTPException:
+        db.rollback(); raise
+    except SQLAlchemyError as exc:
+        db.rollback(); raise wrap_db_error(exc)
+
+
+class OneCDeleteBedIn(BaseModel):
+    allow_building_delete: bool = False
+
+
+@app.delete('/api/admin/onec/beds/{bed_id}')
+def onec_delete_bed(bed_id: int, body: OneCDeleteBedIn, db: Session = Depends(db_session),
+                    u: dict = Depends(current_user)):
+    """Hard-delete unused inventory only; never delete booking/occupancy history."""
+    oid = org_admin(u)
+    try:
+        db.execute(text("SET LOCAL lock_timeout = '10s'"))
+        # Same organization lock as connector hierarchy creation; parent locks
+        # additionally prevent FK inserts from ordinary site actions.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('onec-hierarchy:' || CAST(:org AS text),0))"), {'org': oid})
+        target = row(db, """SELECT b.id, b.room_id, r.building_id
+            FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
+            WHERE b.id=:id AND b.organization_id=:org AND r.organization_id=:org""", id=bed_id, org=oid)
+        if not target:
+            fail('Койко-место не найдено в вашей организации', 404)
+        bid, rid = target['building_id'], target['room_id']
+        params = {'org': oid, 'building': bid, 'room': rid, 'bed': bed_id}
+        # Lock the hierarchy from parent to child. Count in a separate statement
+        # after locks are acquired, including unpublished/archived beds.
+        if not row(db, "SELECT id FROM dorm_booking.buildings WHERE id=:building AND organization_id=:org FOR UPDATE", **params):
+            fail('Общежитие не найдено', 404)
+        for table in ('floors', 'blocks', 'rooms'):
+            db.execute(text(f"SELECT id FROM dorm_booking.{table} WHERE building_id=:building AND organization_id=:org ORDER BY id FOR UPDATE"), params)
+        all_beds = rows(db, """SELECT b.id,b.room_id FROM dorm_booking.beds b
+            JOIN dorm_booking.rooms r ON r.id=b.room_id
+            WHERE r.building_id=:building AND b.organization_id=:org
+            ORDER BY b.id FOR UPDATE OF b""", **params)
+        if not any(b['id']==bed_id and b['room_id']==rid for b in all_beds):
+            fail('Койко-место уже удалено или перемещено. Обновите реестр.', 409)
+        last_building = len(all_beds)==1
+        last_room = not any(b['id']!=bed_id and b['room_id']==rid for b in all_beds)
+        if last_building and not body.allow_building_delete:
+            fail('Это последнее койко-место в общежитии. Обновите реестр и подтвердите удаление общежития.', 409)
+
+        if scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp
+            LEFT JOIN dorm_booking.bookings bk ON bk.bed_period_id=bp.id
+            WHERE bp.bed_id=:bed AND bp.organization_id=:org AND
+            ((bp.status='ACTIVE' AND bp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date)
+             OR bk.status IN ('PENDING_ADMIN','CONFIRMED')))""", **params):
+            fail('Нельзя удалить место: имеется действующее или будущее бронирование, заселение либо иной активный период.', 409)
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.bed_periods WHERE bed_id=:bed AND organization_id=:org)", **params):
+            fail('Нельзя физически удалить место с историей периодов или бронирований. Используйте «Вывести из эксплуатации».', 409)
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.quota_pool_beds WHERE bed_id=:bed)", **params):
+            fail('Сначала исключите койко-место из физического пула.', 409)
+        if scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.university_bed_transfers WHERE bed_id=:bed)", **params):
+            fail('Сначала отзовите передачу койко-места другой организации.', 409)
+
+        room_ids = ([r['id'] for r in rows(db, "SELECT id FROM dorm_booking.rooms WHERE building_id=:building AND organization_id=:org", **params)]
+                    if last_building else [rid] if last_room else [])
+        params['room_ids'] = room_ids
+        if room_ids and scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.booking_bundles WHERE room_id=ANY(CAST(:room_ids AS bigint[])))", **params):
+            fail('Нельзя удалить комнату или общежитие с историей групповых заявок.', 409)
+        if last_building:
+            if scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.quota_pools WHERE building_id=:building AND organization_id=:org)", **params):
+                fail('В общежитии есть пулы. Удаление общежития заблокировано для сохранения их данных.', 409)
+            if scalar(db, """SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk
+                JOIN dorm_booking.tariffs t ON t.id=bk.tariff_id
+                WHERE t.building_id=:building AND t.organization_id=:org)""", **params):
+                fail('В общежитии есть тарифы, связанные с историей бронирований.', 409)
+            if scalar(db, "SELECT to_regclass('dorm_booking.documents') IS NOT NULL") and scalar(db, "SELECT EXISTS(SELECT 1 FROM dorm_booking.documents WHERE building_id=:building AND organization_id=:org)", **params):
+                fail('К общежитию привязаны документы. Сначала перенесите или удалите их отдельно.', 409)
+
+        # Only inventory-specific configuration is removed. Shared comfort
+        # categories, tariffs of other buildings, users and bookings stay intact.
+        for table in ('amenity_values', 'media_files', 'bed_tariff_links'):
+            db.execute(text(f"DELETE FROM dorm_booking.{table} WHERE organization_id=:org AND bed_id=:bed"), params)
+        db.execute(text("DELETE FROM dorm_booking.beds WHERE organization_id=:org AND id=:bed"), params)
+        if room_ids:
+            for table in ('amenity_values', 'media_files'):
+                db.execute(text(f"DELETE FROM dorm_booking.{table} WHERE organization_id=:org AND room_id=ANY(CAST(:room_ids AS bigint[]))"), params)
+            db.execute(text("DELETE FROM dorm_booking.rooms WHERE organization_id=:org AND id=ANY(CAST(:room_ids AS bigint[]))"), params)
+        if last_building:
+            db.execute(text("""DELETE FROM dorm_booking.amenity_values WHERE organization_id=:org AND (
+                building_id=:building OR floor_id IN (SELECT id FROM dorm_booking.floors WHERE building_id=:building AND organization_id=:org)
+                OR block_id IN (SELECT id FROM dorm_booking.blocks WHERE building_id=:building AND organization_id=:org))"""), params)
+            db.execute(text("DELETE FROM dorm_booking.media_files WHERE organization_id=:org AND building_id=:building"), params)
+            for table in ('tariffs', 'blocks', 'floors'):
+                db.execute(text(f"DELETE FROM dorm_booking.{table} WHERE organization_id=:org AND building_id=:building"), params)
+            db.execute(text("DELETE FROM dorm_booking.buildings WHERE organization_id=:org AND id=:building"), params)
+        result = {'ok': True, 'deleted_bed_id': bed_id, 'deleted_room_ids': room_ids,
+                  'deleted_building_id': bid if last_building else None}
+        log(db, u, 'ONEC_BED_DELETED', 'beds', bed_id, 'Удаление койко-места из коннектора 1С', result)
+        db.commit()
+        return result
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as exc:
+        db.rollback()
+        # Additional installed FK constraints may protect other records.
+        state = getattr(exc.orig, 'sqlstate', None) or getattr(exc.orig, 'pgcode', None)
+        if state == '23503':
+            fail('Удаление невозможно: объект связан с другими данными. Никакие изменения не сохранены.', 409)
+        raise wrap_db_error(exc)
+    except SQLAlchemyError as exc:
+        db.rollback()
+        state=getattr(exc.orig,'sqlstate',None) or getattr(exc.orig,'pgcode',None) or 'unknown'
+        fail(f'Удаление не выполнено: ошибка базы данных (SQLSTATE {state}). Изменения отменены.',409)
+
 
 # SPA fallback MUST come after every /api route.
 @app.get('/', include_in_schema=False)
