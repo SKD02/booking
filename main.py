@@ -13783,8 +13783,14 @@ def gpb_start_order(body,kind,background_tasks,db,u):
         db.commit();return {**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
     except HTTPException:
         db.rollback();raise
-    except BankError:
-        db.rollback();fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
+    except BankError as exc:
+        db.rollback()
+        logger.warning("GPB checkout precheck failed: %s", str(exc))
+        fail(
+            'Не удалось проверить доступ к тестовому магазину Газпромбанка. '
+            'Оплата не начата. Обратитесь к администратору.',
+            503
+        )
     except SQLAlchemyError as exc:
         db.rollback();raise wrap_db_error(exc)
 
