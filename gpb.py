@@ -46,6 +46,10 @@ class GPBClient:
     def __init__(self, env=None, request=None):
         env = os.environ if env is None else env
         self.enabled = env.get('GPB_ENABLED','false').lower() in ('1','true','yes')
+        # Explicit opt-in for isolated TEST deployments; strict mode is the default.
+        self.test_use_role_permissions = (
+            env.get('GPB_TEST_USE_ROLE_PERMISSIONS','false').strip().lower() == 'true'
+        )
         self.merchant = env.get('GPB_MERCHANT_ID','').strip()
         self.account = env.get('GPB_ACCOUNT_ID','').strip()
         self.portal = env.get('GPB_PORTAL_ID','').strip()
@@ -69,6 +73,10 @@ class GPBClient:
                 raise RuntimeError('GPB_FRONTEND_URL: укажите HTTPS origin или локальный адрес для теста')
             if bool(self.callback_user)!=bool(self.callback_password):
                 raise RuntimeError('GPB: Basic Auth требует обе переменные')
+        logging.getLogger('dorm_booking.gpb').warning(
+            'GPB CONFIG: enabled=%s; test_use_role_permissions=%s',
+            self.enabled, self.test_use_role_permissions
+        )
     def _http(self, method, path, data=None, session=None):
         body=urlencode(data or {}).encode() if method=='POST' else None
         headers={'Accept':'application/json'}
@@ -112,18 +120,17 @@ class GPBClient:
         with self._lock:
             if self._permission_at and time.monotonic() - self._permission_at < 60:
                 return
-    
+
             data = self.call('GET', '/merchant/statistics/permission')
-    
             merchants = data.get('merchants') or []
-    
+            if not isinstance(merchants, list) or not all(isinstance(m, dict) for m in merchants):
+                raise BankError('INVALID_BANK_RESPONSE')
+
             merchant = next(
                 (m for m in merchants if m.get('id') == self.merchant),
                 None
             )
-    
             refund = data.get('refund')
-    
             if 'refund' not in data:
                 refund_status = 'MISSING'
             elif refund is True:
@@ -132,71 +139,59 @@ class GPBClient:
                 refund_status = 'FALSE'
             else:
                 refund_status = 'INVALID_TYPE'
-    
+
             accounts = (merchant.get('accounts') or []) if merchant else []
-    
-            account_found = any(
-                a.get('id') == self.account for a in accounts
-            )
-    
-            logging.getLogger('dorm_booking.gpb').warning(
+            if not isinstance(accounts, list) or not all(isinstance(a, dict) for a in accounts):
+                raise BankError('INVALID_BANK_RESPONSE')
+            account_found = any(a.get('id') == self.account for a in accounts)
+
+            logger = logging.getLogger('dorm_booking.gpb')
+            logger.warning(
                 'GPB PERMISSIONS: refund=%s; merchants_count=%s; '
-                'merchant_found=%s; accounts_count=%s; account_found=%s',
-                refund_status,
-                len(merchants),
-                merchant is not None,
-                len(accounts),
-                account_found
+                'merchant_found=%s; accounts_count=%s; account_found=%s; '
+                'test_use_role_permissions=%s',
+                refund_status, len(merchants), merchant is not None,
+                len(accounts), account_found, self.test_use_role_permissions
             )
-    
-        if not merchant:
-            raise BankError('MERCHANT_NOT_ACCESSIBLE')
-        
-        if not account_found:
-            raise BankError('MERCHANT_ACCOUNT_MISSING')
-        
-        use_role_permissions = (
-            os.getenv('GPB_TEST_USE_ROLE_PERMISSIONS', 'false')
-            .strip().lower() == 'true'
-        )
-        
-        if use_role_permissions:
-            # Экспериментальная проверка для тестового магазина.
-            role = merchant.get('role') or {}
-            permissions = role.get('permissions') or []
-        
-            required_permissions = (
-                'REFUND_PAYMENT',
-                'COMPLETE_PAYMENT',
-                'REVERSAL_PREAUTHORIZATION'
-            )
-        
-            missing_permissions = [
-                name for name in required_permissions
-                if not any(
-                    isinstance(permission, dict)
-                    and permission.get(name) == 'MANAGE'
-                    for permission in permissions
+
+            if not merchant:
+                raise BankError('MERCHANT_NOT_ACCESSIBLE')
+            if not account_found:
+                raise BankError('MERCHANT_ACCOUNT_MISSING')
+
+            if self.test_use_role_permissions:
+                # Test only: the actual bank still decides whether operations are permitted.
+                role = merchant.get('role') or {}
+                if not isinstance(role, dict):
+                    raise BankError('INVALID_BANK_RESPONSE')
+                permissions = role.get('permissions') or []
+                if not isinstance(permissions, list) or not all(isinstance(p, dict) for p in permissions):
+                    raise BankError('INVALID_BANK_RESPONSE')
+
+                required_permissions = (
+                    'REFUND_PAYMENT', 'COMPLETE_PAYMENT', 'REVERSAL_PREAUTHORIZATION'
                 )
-            ]
-        
-            logging.getLogger('dorm_booking.gpb').warning(
-                'GPB TEST ROLE CHECK: refund=%s; missing_permissions=%s',
-                refund,
-                missing_permissions
-            )
-        
-            if missing_permissions:
-                raise BankError('MERCHANT_ROLE_PERMISSION_MISSING')
-        
-            if refund is not True and refund is not False:
-                raise BankError('MERCHANT_REFUND_FLAG_INVALID')
-        
-        else:
-            # Стандартная проверка согласно документации банка.
-            if refund is not True:
-                raise BankError('MERCHANT_REFUND_PERMISSION_MISSING')
-    
+                missing_permissions = []
+                for name in required_permissions:
+                    values = [p[name] for p in permissions if name in p]
+                    if not values or any(value != 'MANAGE' for value in values):
+                        missing_permissions.append(name)
+
+                logger.warning(
+                    'GPB TEST ROLE CHECK: refund=%s; missing_permissions=%s',
+                    refund_status, missing_permissions
+                )
+
+                if missing_permissions:
+                    raise BankError('MERCHANT_ROLE_PERMISSION_MISSING')
+                if refund is not True and refund is not False:
+                    raise BankError('MERCHANT_REFUND_FLAG_INVALID')
+            else:
+                # Standard documented check, unchanged by default.
+                if refund is not True:
+                    raise BankError('MERCHANT_REFUND_PERMISSION_MISSING')
+
+            # Cache only successful checks in BOTH modes, under the same lock.
             self._permission_at = time.monotonic()
     def hosted_url(self,order_id):
         if not ORDER_RE.fullmatch(order_id):raise ValueError('Invalid order')
