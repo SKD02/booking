@@ -149,14 +149,53 @@ class GPBClient:
                 account_found
             )
     
+        if not merchant:
+            raise BankError('MERCHANT_NOT_ACCESSIBLE')
+        
+        if not account_found:
+            raise BankError('MERCHANT_ACCOUNT_MISSING')
+        
+        use_role_permissions = (
+            os.getenv('GPB_TEST_USE_ROLE_PERMISSIONS', 'false')
+            .strip().lower() == 'true'
+        )
+        
+        if use_role_permissions:
+            # Экспериментальная проверка для тестового магазина.
+            role = merchant.get('role') or {}
+            permissions = role.get('permissions') or []
+        
+            required_permissions = (
+                'REFUND_PAYMENT',
+                'COMPLETE_PAYMENT',
+                'REVERSAL_PREAUTHORIZATION'
+            )
+        
+            missing_permissions = [
+                name for name in required_permissions
+                if not any(
+                    isinstance(permission, dict)
+                    and permission.get(name) == 'MANAGE'
+                    for permission in permissions
+                )
+            ]
+        
+            logging.getLogger('dorm_booking.gpb').warning(
+                'GPB TEST ROLE CHECK: refund=%s; missing_permissions=%s',
+                refund,
+                missing_permissions
+            )
+        
+            if missing_permissions:
+                raise BankError('MERCHANT_ROLE_PERMISSION_MISSING')
+        
+            if refund is not True and refund is not False:
+                raise BankError('MERCHANT_REFUND_FLAG_INVALID')
+        
+        else:
+            # Стандартная проверка согласно документации банка.
             if refund is not True:
                 raise BankError('MERCHANT_REFUND_PERMISSION_MISSING')
-    
-            if not merchant:
-                raise BankError('MERCHANT_NOT_ACCESSIBLE')
-    
-            if not account_found:
-                raise BankError('MERCHANT_ACCOUNT_MISSING')
     
             self._permission_at = time.monotonic()
     def hosted_url(self,order_id):
