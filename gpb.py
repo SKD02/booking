@@ -1,6 +1,3 @@
-"""Gazprombank test acquiring, hosted payment page. No card data is accepted.
-Protocol: provided GPB documentation, CPA/RP and merchant console API v4.
-"""
 from __future__ import annotations
 import json
 import os
