@@ -1,3 +1,6 @@
+"""Gazprombank test acquiring, hosted payment page. No card data is accepted.
+Protocol: provided GPB documentation, CPA/RP and merchant console API v4.
+"""
 from __future__ import annotations
 import json
 import os
@@ -9,6 +12,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlencode, urlsplit, quote
 import urllib.request
 import urllib.error
+import logging
 
 TEST_HOST = 'https://lt.pga.gazprombank.ru'
 MAX_CANCELLATION_HOURS = Decimal('24.00')
@@ -69,6 +73,10 @@ class GPBClient:
                 raise RuntimeError('GPB_FRONTEND_URL: укажите HTTPS origin или локальный адрес для теста')
             if bool(self.callback_user)!=bool(self.callback_password):
                 raise RuntimeError('GPB: Basic Auth требует обе переменные')
+        logging.getLogger('dorm_booking.gpb').warning(
+            'GPB CONFIG: enabled=%s; test_use_role_permissions=%s',
+            self.enabled, self.test_use_role_permissions
+        )
     def _http(self, method, path, data=None, session=None):
         body=urlencode(data or {}).encode() if method=='POST' else None
         headers={'Accept':'application/json'}
@@ -123,10 +131,28 @@ class GPBClient:
                 None
             )
             refund = data.get('refund')
+            if 'refund' not in data:
+                refund_status = 'MISSING'
+            elif refund is True:
+                refund_status = 'TRUE'
+            elif refund is False:
+                refund_status = 'FALSE'
+            else:
+                refund_status = 'INVALID_TYPE'
+
             accounts = (merchant.get('accounts') or []) if merchant else []
             if not isinstance(accounts, list) or not all(isinstance(a, dict) for a in accounts):
                 raise BankError('INVALID_BANK_RESPONSE')
             account_found = any(a.get('id') == self.account for a in accounts)
+
+            logger = logging.getLogger('dorm_booking.gpb')
+            logger.warning(
+                'GPB PERMISSIONS: refund=%s; merchants_count=%s; '
+                'merchant_found=%s; accounts_count=%s; account_found=%s; '
+                'test_use_role_permissions=%s',
+                refund_status, len(merchants), merchant is not None,
+                len(accounts), account_found, self.test_use_role_permissions
+            )
 
             if not merchant:
                 raise BankError('MERCHANT_NOT_ACCESSIBLE')
@@ -150,6 +176,11 @@ class GPBClient:
                     values = [p[name] for p in permissions if name in p]
                     if not values or any(value != 'MANAGE' for value in values):
                         missing_permissions.append(name)
+
+                logger.warning(
+                    'GPB TEST ROLE CHECK: refund=%s; missing_permissions=%s',
+                    refund_status, missing_permissions
+                )
 
                 if missing_permissions:
                     raise BankError('MERCHANT_ROLE_PERMISSION_MISSING')

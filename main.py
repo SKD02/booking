@@ -3557,7 +3557,6 @@ def _create_booking(body, background_tasks, db, u, *, commit=True, expected_mino
                 'message':'Бронирование подтверждено автоматически' if auto_confirm else 'Заявка отправлена администратору'}
     except SQLAlchemyError as e:
         if commit: db.rollback()
-        elif not gpb_is_business_db_error(e): raise
         raise wrap_db_error(e)
 
 
@@ -3754,8 +3753,6 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
                         booking_fee_lines.append({'login':login,'bed_id':bed,'amount':amount or 0})
                     checks.append({'index':idx,'bed_id':bed,'available':True,**({'booking_amount':amount,'check_out':finish} if body.kind=='HOSTEL_MULTI' or idx==0 else {})})
             except (HTTPException,SQLAlchemyError) as exc:
-                if GPB.enabled and not preview and isinstance(exc,SQLAlchemyError) and not gpb_is_business_db_error(exc):
-                    raise
                 # Expose only offer-level diagnostic messages; never disclose another student's profile or raw SQL.
                 diagnostic=getattr(getattr(exc,'orig',None),'diag',None)
                 detail=str(exc.detail if isinstance(exc,HTTPException) else (getattr(diagnostic,'message_primary',None) or getattr(exc,'orig',exc))).split('\n',1)[0]
@@ -3775,9 +3772,7 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
                     db.execute(text("UPDATE dorm_booking.bookings SET bundle_reply='ACCEPTED' WHERE bundle_id=:id AND bundle_reply='WAITING'"),{'id':gid})
                     if not scalar(db,'SELECT dorm_booking.confirm_booking_bundle(:id)',id=gid): fail('Не удалось оформить заявку',409)
                     bundle_status=scalar(db,'SELECT status FROM dorm_booking.booking_bundles WHERE id=:id',id=gid)
-            except (HTTPException,SQLAlchemyError) as exc:
-                if GPB.enabled and not preview and isinstance(exc,SQLAlchemyError) and not gpb_is_business_db_error(exc):
-                    raise
+            except (HTTPException,SQLAlchemyError):
                 ready=False
                 checks=[{'index':x['index'],'bed_id':x['bed_id'],'available':False} for x in checks]
         # Expose only the price of each selected bed, not the participant's
@@ -13791,6 +13786,7 @@ def gpb_start_order(body,kind,background_tasks,db,u):
         db.rollback();raise
     except BankError as exc:
         db.rollback()
+        logger.warning('GPB checkout precheck failed: %s',str(exc))
         fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
     except SQLAlchemyError as exc:
         db.rollback();raise wrap_db_error(exc)
@@ -13891,11 +13887,13 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
     if not GPB.enabled:return gpb_xml(kind,False,'Unavailable')
     args=gpb_callback_fields(request)
     if not args:
+        logger.warning('GPB RP rejected: invalid callback fields')
         return gpb_xml(kind,False,'Invalid request')
     oid,token=args
     try:
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
         if not p:
+            logger.warning('GPB RP rejected: no matching order and bank token')
             return gpb_xml(kind,False,'Unknown transaction')
         first=p.get('rp_first_received_at') is None
         if first:
@@ -13912,7 +13910,7 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
         # premature error back to the bank and waiting for the worker. Repeated
         # callbacks respect the worker's backoff and row lock.
         if p['state']=='AWAITING' and p['next_attempt_at']<=scalar(db,'SELECT clock_timestamp()'):
-            gpb_process_due(db,p)
+            gpb_reconcile_order(db,p)
             p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id FOR UPDATE",id=oid)
         ok=gpb_can_acknowledge_registration(p)
         if ok:
@@ -13920,10 +13918,11 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
               SET rp_acknowledged_at=COALESCE(rp_acknowledged_at,clock_timestamp())
               WHERE id=:id"""),{'id':oid})
         db.commit()
+        logger.warning('GPB RP reconciled: state=%s; acknowledged=%s',p['state'],ok)
         return gpb_xml(kind,ok,'OK' if ok else 'Checking transaction')
     except (SQLAlchemyError,HTTPException,ValueError) as exc:
         db.rollback()
-        gpb_note_fault('RP',gpb_db_code(exc))
+        logger.warning('GPB RP reconciliation failed: %s',type(exc).__name__)
         return gpb_xml(kind,False,'Temporary unavailable')
 
 
@@ -13932,80 +13931,18 @@ def gpb_update(db,p,state,error=None,**values):
     allowed={'authorized_at','capture_due_at','booking_id','bundle_id'}
     if set(values)-allowed:raise ValueError('Invalid payment transition')
     fields=', '.join(f'{name}=:{name}' for name in values)
-    # The state is a server-side enum value. Use a fixed expression chosen in
-    # Python rather than reusing a bound state parameter in an unrelated CASE.
-    schedule='CAST(:capture_due_at AS timestamptz)' if state=='HELD' else 'clock_timestamp()'
-    if state=='HELD' and values.get('capture_due_at') is None:
-        schedule='capture_due_at'
     db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET state=:state,last_error=:error,updated_at=clock_timestamp(),"
-                    "next_attempt_at="+schedule+(', '+fields if fields else '')+" WHERE id=:id"),
-               {'state':state,'error':error,'id':p['id'],**values})
-
-
-def gpb_sqlstate(exc):
-    # SQLAlchemy may wrap a DBAPI error or be chained behind an HTTPException.
-    # Never inspect/emit str(exc), SQL, bind values, card data or bank responses.
-    seen=set()
-    pending=[exc]
-    while pending:
-        item=pending.pop()
-        if item is None or id(item) in seen:continue
-        seen.add(id(item))
-        state=getattr(item,'sqlstate',None) or getattr(item,'pgcode',None)
-        if isinstance(state,str) and len(state)==5 and state.isalnum() and state.isascii():
-            return state.upper()
-        pending.extend((getattr(item,'__context__',None),getattr(item,'__cause__',None),getattr(item,'orig',None)))
-    return None
-
-
-def gpb_is_business_db_error(exc):
-    state=gpb_sqlstate(exc)
-    # SQL user exceptions and integrity conflicts can describe failed eligibility.
-    # Unknown syntax, missing schema, connection and transaction faults cannot.
-    return bool(state and (state.startswith('23') or state=='P0001'))
-
-
-def gpb_db_code(exc):
-    state=gpb_sqlstate(exc)
-    if state:return 'DB_'+state
-    if isinstance(exc,SQLAlchemyError):return 'DB_UNKNOWN'
-    if isinstance(exc,HTTPException):return 'APP_HTTP_'+str(exc.status_code)
-    return 'APP_RECONCILIATION_ERROR'
-
-
-# One warning per diagnostic code per process, reset only on restart.
-# No order IDs or personal data. Finite SQLSTATE namespace, no raw exceptions.
-_gpb_reported_faults=set()
-def gpb_note_fault(stage,code):
-    key=(stage,code)
-    if key not in _gpb_reported_faults:
-        _gpb_reported_faults.add(key)
-        logger.warning('GPB reconciliation suspended temporarily: stage=%s; code=%s',stage,code)
+                    "next_attempt_at=CASE WHEN :state='HELD' THEN COALESCE(CAST(:due AS timestamptz),capture_due_at) ELSE clock_timestamp() END"
+                    +(', '+fields if fields else '')+" WHERE id=:id"),
+               {'state':state,'error':error,'id':p['id'],'due':values.get('capture_due_at'),**values})
 
 
 def gpb_retry(db,p,code='BANK_PENDING'):
-    # Persist the delay atomically. For a local DB failure, avoid repeatedly
-    # querying the bank while the same SQL/schema failure remains unresolved.
-    local_error=(code.startswith(('DB_','APP_')) or code=='BOOKING_TEMPORARILY_UNAVAILABLE')
-    if local_error:gpb_note_fault('ORDER',code)
-    delay=900 if local_error else min(300,5+15*max(0,int(p.get('attempts',0))))
+    if p.get('last_error')!=code:
+        logger.warning('GPB reconciliation pending: state=%s; code=%s',p['state'],code)
     db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET attempts=attempts+1,
-        next_attempt_at=clock_timestamp()+CAST(:delay AS integer)*interval '1 second',
-        last_error=:code,updated_at=clock_timestamp() WHERE id=:id"""),
-        {'code':code,'id':p['id'],'delay':delay})
-
-
-def gpb_process_due(db,p):
-    # Keep the row lock outside the savepoint. If local reconciliation throws,
-    # roll back only its work and persist a 15-minute retry before committing.
-    # Never retry a capture/reversal POST without checking bank history first.
-    try:
-        with db.begin_nested():
-            gpb_reconcile_order(db,p)
-    except SQLAlchemyError as exc:
-        gpb_retry(db,p,gpb_db_code(exc))
-    except (HTTPException,ValueError,TypeError,KeyError) as exc:
-        gpb_retry(db,p,gpb_db_code(exc))
+        next_attempt_at=clock_timestamp()+make_interval(secs=>LEAST(120,5+10*LEAST(attempts,12))),
+        last_error=:code,updated_at=clock_timestamp() WHERE id=:id"""),{'code':code,'id':p['id']})
 
 
 def gpb_authorization_time(details,now):
@@ -14033,12 +13970,19 @@ def gpb_reconcile_order(db,p):
     except BankError as exc:gpb_retry(db,p,str(exc)[:80]);return
     if not GPB.matching(details,p):
         # A forged callback or unrelated transaction can never authorize a booking.
+        # Only comparison booleans, never bank tokens, IDs, card or response bodies.
+        if p.get('last_error')!='BANK_IDENTITY_UNVERIFIED':
+            params=details.get('params') or {}
+            logger.warning('GPB identity check: token_match=%s merchant_match=%s order_match=%s params_match=%s account_match=%s',
+                details.get('token')==p['bank_token'],details.get('merchantId')==GPB.merchant,
+                details.get('merchantTrx')==p['id'],isinstance(params,dict) and params.get('order_id')==p['id'],
+                details.get('accountId') in (None,'',GPB.account))
         gpb_retry(db,p,'BANK_IDENTITY_UNVERIFIED');return
     outcome=bank_outcome(details)
     if state in ('AWAITING','RELEASE_PENDING') and (full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED'):
         gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
     if outcome in ('HELD','CAPTURED') and not GPB.matching_amount(details,p):
-        gpb_note_fault('ORDER','AMOUNT_OR_CURRENCY_MISMATCH')
+        logger.warning('GPB verified bank state but amount or currency mismatch; manual review')
         gpb_update(db,p,'REVIEW','AMOUNT_OR_CURRENCY_MISMATCH');return
     if state=='AWAITING':
         if outcome=='FAILED':gpb_update(db,p,'FAILED','BANK_DECLINED');return
@@ -14049,6 +13993,12 @@ def gpb_reconcile_order(db,p):
             # using the bank's refund endpoint, not normal capture or a booking.
             gpb_update(db,p,'RELEASE_PENDING','UNEXPECTED_ONE_STAGE');return
         if outcome!='HELD':
+            if p.get('last_error')!='BANK_PENDING':
+                known_status=details.get('status')
+                if known_status not in ('INTERIM_SUCCESS','PROCESSING','SUCCESS','ERROR','DECLINED','FAILED','REFUND','REVERSED'):
+                    known_status='OTHER_OR_MISSING'
+                logger.warning('GPB awaiting verified hold: bank_status=%s; preauth_code_match=%s; extended_code_present=%s',
+                    known_status,details.get('extendedCode')=='PREAUTHORIZATION_OK',bool(details.get('extendedCode')))
             gpb_retry(db,p);return
         at=gpb_authorization_time(details,now)
         # The checkout expiry bounds when the bank may authorize the payment,
@@ -14065,12 +14015,10 @@ def gpb_reconcile_order(db,p):
                 target=gpb_create_target(db,user,p['draft_kind'],p['draft'],p['amount_minor'],p['host_organization_id'],commit=False)
                 gpb_update(db,p,'HELD',authorized_at=at,capture_due_at=at+timedelta(seconds=p['cancellation_seconds']),**target)
         except HTTPException as exc:
-            sqlstate=gpb_sqlstate(exc)
-            if exc.status_code>=500 or (sqlstate and not gpb_is_business_db_error(exc)):
-                gpb_retry(db,p,gpb_db_code(exc))
+            if exc.status_code>=500:gpb_retry(db,p,'BOOKING_TEMPORARILY_UNAVAILABLE')
             else:gpb_update(db,p,'RELEASE_PENDING','BOOKING_UNAVAILABLE',authorized_at=at)
-        except SQLAlchemyError as exc:
-            gpb_retry(db,p,gpb_db_code(exc))
+        except SQLAlchemyError:
+            gpb_retry(db,p,'BOOKING_TEMPORARILY_UNAVAILABLE')
         return
     if state=='CAPTURE_PENDING':
         if outcome=='CAPTURED':
@@ -14128,8 +14076,7 @@ def start_gpb_payment_worker():
     stop=_gpb_worker_stop
     def loop():
         global engine
-        delay=5
-        while not stop.wait(delay):
+        while not stop.wait(5):
             try:
                 if engine is None:engine=create_engine(DATABASE_URL,pool_pre_ping=True,future=True)
                 # Multiple app instances are safe: the row lock serializes each
@@ -14142,13 +14089,10 @@ def start_gpb_payment_worker():
                           AND next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,id
                           LIMIT 1 FOR UPDATE SKIP LOCKED""")
                         if not p:break
-                        gpb_process_due(db,p);db.commit()
-                delay=5
+                        gpb_reconcile_order(db,p);db.commit()
             except Exception as exc:
-                # Even if the DB is too broken to persist a per-order retry,
-                # back off the WHOLE worker; no 5-second error/bank request loop.
-                delay=min(900,max(60,delay*2))
-                gpb_note_fault('WORKER',gpb_db_code(exc))
+                # Do NOT log bank tokens, raw responses, SQL params or secrets.
+                logger.warning('GPB payment reconciliation will retry (%s)',type(exc).__name__)
     threading.Thread(target=loop,name='gpb-payment-worker',daemon=True).start()
 
 @app.on_event('shutdown')
