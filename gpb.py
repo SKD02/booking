@@ -12,7 +12,6 @@ from decimal import Decimal, ROUND_HALF_UP
 from urllib.parse import urlencode, urlsplit, quote
 import urllib.request
 import urllib.error
-import logging
 
 TEST_HOST = 'https://lt.pga.gazprombank.ru'
 MAX_CANCELLATION_HOURS = Decimal('24.00')
@@ -73,10 +72,6 @@ class GPBClient:
                 raise RuntimeError('GPB_FRONTEND_URL: укажите HTTPS origin или локальный адрес для теста')
             if bool(self.callback_user)!=bool(self.callback_password):
                 raise RuntimeError('GPB: Basic Auth требует обе переменные')
-        logging.getLogger('dorm_booking.gpb').warning(
-            'GPB CONFIG: enabled=%s; test_use_role_permissions=%s',
-            self.enabled, self.test_use_role_permissions
-        )
     def _http(self, method, path, data=None, session=None):
         body=urlencode(data or {}).encode() if method=='POST' else None
         headers={'Accept':'application/json'}
@@ -131,28 +126,10 @@ class GPBClient:
                 None
             )
             refund = data.get('refund')
-            if 'refund' not in data:
-                refund_status = 'MISSING'
-            elif refund is True:
-                refund_status = 'TRUE'
-            elif refund is False:
-                refund_status = 'FALSE'
-            else:
-                refund_status = 'INVALID_TYPE'
-
             accounts = (merchant.get('accounts') or []) if merchant else []
             if not isinstance(accounts, list) or not all(isinstance(a, dict) for a in accounts):
                 raise BankError('INVALID_BANK_RESPONSE')
             account_found = any(a.get('id') == self.account for a in accounts)
-
-            logger = logging.getLogger('dorm_booking.gpb')
-            logger.warning(
-                'GPB PERMISSIONS: refund=%s; merchants_count=%s; '
-                'merchant_found=%s; accounts_count=%s; account_found=%s; '
-                'test_use_role_permissions=%s',
-                refund_status, len(merchants), merchant is not None,
-                len(accounts), account_found, self.test_use_role_permissions
-            )
 
             if not merchant:
                 raise BankError('MERCHANT_NOT_ACCESSIBLE')
@@ -176,11 +153,6 @@ class GPBClient:
                     values = [p[name] for p in permissions if name in p]
                     if not values or any(value != 'MANAGE' for value in values):
                         missing_permissions.append(name)
-
-                logger.warning(
-                    'GPB TEST ROLE CHECK: refund=%s; missing_permissions=%s',
-                    refund_status, missing_permissions
-                )
 
                 if missing_permissions:
                     raise BankError('MERCHANT_ROLE_PERMISSION_MISSING')
@@ -231,7 +203,10 @@ class GPBClient:
 
 def bank_outcome(details):
     status=details.get('status')
-    if status=='INTERIM_SUCCESS' and details.get('extendedCode')=='PREAUTHORIZATION_OK': return 'HELD'
+    # The authenticated history API documents extendedCode as optional.
+    # A known positive intermediate state for our preauthorization is sufficient
+    # when that optional field is absent, but never accept a conflicting code.
+    if status=='INTERIM_SUCCESS' and details.get('extendedCode') in (None,'','PREAUTHORIZATION_OK'): return 'HELD'
     if status=='SUCCESS': return 'CAPTURED'
     if status in ('REFUND','REVERSED'):return 'RELEASED'
     if status in ('DECLINED','ERROR','FAILED'): return 'FAILED'
