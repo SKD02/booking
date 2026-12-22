@@ -13711,6 +13711,8 @@ def gpb_visible(order):
             'registration_received':order.get('rp_first_received_at') is not None,
             'cancellation_seconds':order.get('cancellation_seconds'),
             'amount_minor':order['amount_minor'],'currency':'RUB','capture_due_at':order.get('capture_due_at'),
+            'failure_code':order.get('last_error') if order['state']=='FAILED' and order.get('last_error') in
+                ('BANK_DECLINED','CHECKOUT_EXPIRED','CHECKOUT_SUPERSEDED') else None,
             'expires_at':order.get('expires_at'),'message':{
                 'AWAITING':'Ожидаем подтверждения банка.',
                 'HELD':'Блокировка средств подтверждена. Бронирование оформлено.',
@@ -13732,107 +13734,86 @@ def payment_config(u:dict=Depends(current_user)):
 
 @app.post('/api/payments/gpb/start')
 def gpb_start(body:GPBStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
-    return gpb_start_with_history(body,'SINGLE',background_tasks,db,u)
+    return gpb_start_order(body,'SINGLE',background_tasks,db,u)
 
 
 @app.post('/api/payments/gpb/bundle/start')
 def gpb_start_bundle(body:GPBBundleStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
     roles(u,'STUDENT')
-    return gpb_start_with_history(body,'BUNDLE',background_tasks,db,u)
-
-
-def gpb_start_with_history(body,kind,background_tasks,db,u):
-    # Keep failed checkout starts in the same order table, as terminal FAILED
-    # rows. They never enter CPA/RP or the reconciliation queue.
-    roles(u,'STUDENT','GUEST')
-    if kind=='BUNDLE':roles(u,'STUDENT')
-    try:
-        return gpb_start_order(body,kind,background_tasks,db,u)
-    except Exception as exc:
-        try:
-            db.rollback()
-            # A zero-price booking is not a payment attempt; retain the
-            # existing positive-amount constraint and unchanged free flow.
-            if body.expected_amount_minor>0 and str(uuid.UUID(body.request_id))==body.request_id.lower():
-                code='START_UNAVAILABLE' if not isinstance(exc,HTTPException) or exc.status_code>=500 else 'START_REJECTED'
-                identity=gpb_identity(u)
-                # Reserve a separate, deterministic history key for failures.
-                # The real request_id remains available for a safe checkout
-                # retry, and a subsequent successful order remains distinct.
-                failure_req=str(uuid.uuid5(uuid.NAMESPACE_URL,'gpb-start-failure:'+identity+':'+body.request_id))
-                mode=getattr(body,'mode','EXACT_BED')
-                arrival=getattr(body,'arrival_time',None)
-                summary={'mode':mode if mode in ('EXACT_BED','QUOTA') else None,
-                         'kind':getattr(body,'kind',None),
-                         'whole_room':bool(getattr(body,'whole_room',False)),
-                         'check_in':body.check_in.isoformat(),
-                         'check_out':body.check_out.isoformat() if getattr(body,'check_out',None) else None,
-                         'arrival_time':arrival if arrival in ARRIVAL_TIMES else None,
-                         'checkout_request_id':body.request_id}
-                # The requested amount and home org are informational only:
-                # a failed precheck may not have resolved the host or price.
-                # No token, linked booking, authorized_at or capture deadline.
-                db.execute(text("""INSERT INTO dorm_booking.gpb_payment_orders AS failure
-                  (id,owner_user_id,organization_id,host_organization_id,identity_key,request_id,
-                   draft_kind,draft,amount_minor,state,attempts,last_error,expires_at)
-                  SELECT :id,:uid,:org,:org,:identity,:failure_req,:kind,CAST(:summary AS jsonb),
-                         :amount,'FAILED',1,:code,clock_timestamp()
-                  WHERE NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_payment_orders
-                    WHERE identity_key=:identity AND request_id=:req)
-                  ON CONFLICT(identity_key,request_id) DO UPDATE SET
-                    attempts=failure.attempts+1,updated_at=clock_timestamp(),last_error=EXCLUDED.last_error
-                  WHERE failure.state='FAILED' AND failure.bank_token IS NULL
-                    AND failure.booking_id IS NULL AND failure.bundle_id IS NULL
-                    AND failure.last_error IN ('START_UNAVAILABLE','START_REJECTED')
-                    AND failure.draft->>'checkout_request_id'=:req"""),
-                  {'id':secrets.token_hex(16),'uid':u['id'],'org':u['organization_id'],
-                   'identity':identity,'req':body.request_id,'failure_req':failure_req,'kind':kind,
-                   'summary':json.dumps(summary,ensure_ascii=False),
-                   'amount':body.expected_amount_minor,'code':code})
-                db.commit()
-        except Exception:
-            # History persistence must never hide the original checkout error.
-            try:db.rollback()
-            except Exception:pass
-        raise
+    return gpb_start_order(body,'BUNDLE',background_tasks,db,u)
 
 
 def gpb_start_order(body,kind,background_tasks,db,u):
     roles(u,'STUDENT','GUEST');gpb_require_enabled()
+    if kind=='BUNDLE':roles(u,'STUDENT')
     try:
         if str(uuid.UUID(body.request_id))!=body.request_id.lower(): raise ValueError()
     except (ValueError,AttributeError):
         fail('Некорректный идентификатор запроса.',422)
     identity=gpb_identity(u)
     draft=gpb_draft_model(kind,body.model_dump()).model_dump(mode='json')
-    # One unfinished checkout per payer across every booking type. Replay is
-    # permitted only for an identical immutable draft and amount.
-    old=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
-        WHERE identity_key=:identity AND request_id=:req FOR UPDATE""",identity=identity,req=body.request_id)
-    if old:
-        if old['draft_kind']!=kind or old['draft']!=draft or old['amount_minor']!=body.expected_amount_minor or (body.expected_cancellation_hours is not None and cancellation_seconds(body.expected_cancellation_hours)!=old['cancellation_seconds']):
-            fail('Параметры оплаты изменились. Создайте новый запрос.',409)
-        result=gpb_visible(old)
-        if old['state']=='AWAITING' and not old['bank_token'] and old['expires_at']>scalar(db,'SELECT clock_timestamp()'):
-            result['payment_url']=GPB.hosted_url(old['id'])
-        db.commit();return result
-    db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',updated_at=clock_timestamp()
-        WHERE identity_key=:identity AND state='AWAITING' AND bank_token IS NULL AND expires_at<=clock_timestamp()"""),{'identity':identity})
-    existing=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
-      WHERE identity_key=:identity AND booking_id IS NULL AND bundle_id IS NULL AND state IN ('AWAITING','RELEASE_PENDING','REVIEW')
-      ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",identity=identity)
-    if existing:
-        result=gpb_visible(existing)
-        if existing['state']=='AWAITING' and not existing['bank_token'] and existing['draft_kind']==kind and existing['draft']==draft and existing['amount_minor']==body.expected_amount_minor and (body.expected_cancellation_hours is None or cancellation_seconds(body.expected_cancellation_hours)==existing['cancellation_seconds']):
-            result['payment_url']=GPB.hosted_url(existing['id'])
-        db.commit();return result
+    def same_request(p):
+        return (p['draft_kind']==kind and p['draft']==draft and
+                p['amount_minor']==body.expected_amount_minor and
+                (body.expected_cancellation_hours is None or
+                 cancellation_seconds(body.expected_cancellation_hours)==p['cancellation_seconds']))
     try:
-        if body.expected_amount_minor>0:GPB.check_permissions()
+        # Serialize checkout-start requests only (distinct from booking and
+        # worker locks), so parallel browser requests cannot create two orders.
+        db.execute(text("SELECT pg_advisory_xact_lock(hashtext('gpb-checkout'),hashtext(:identity))"),{'identity':identity})
+        db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',last_error='CHECKOUT_EXPIRED',
+            updated_at=clock_timestamp() WHERE identity_key=:identity AND state='AWAITING'
+            AND bank_token IS NULL AND expires_at<=clock_timestamp()"""),{'identity':identity})
+        old=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+            WHERE identity_key=:identity AND request_id=:req FOR UPDATE""",identity=identity,req=body.request_id)
+        reuse=None
+        supersede=None
+        if old:
+            # An identical request with a known bank outcome is idempotent.
+            if not same_request(old):
+                fail('Параметры оплаты изменились. Создайте новый запрос.',409)
+            if old['state']!='AWAITING' or old['bank_token']:
+                result=gpb_visible(old);db.commit();return result
+            reuse=old
+        else:
+            existing=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+              WHERE identity_key=:identity AND booking_id IS NULL AND bundle_id IS NULL
+                AND state IN ('AWAITING','RELEASE_PENDING','REVIEW')
+              ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",identity=identity)
+            if existing:
+                if existing['state']=='AWAITING' and existing['bank_token'] and same_request(existing):
+                    result=gpb_visible(existing);db.commit();return result
+                elif (existing['state']=='AWAITING' and not existing['bank_token']
+                      and not existing.get('authorized_at') and not existing.get('rp_first_received_at')):
+                    # CPA must commit a bank token before accepting payment.
+                    # A new logical checkout may replace an unbound
+                    # order only while this row is locked. If CPA wins the
+                    # lock, its token will instead prevent replacement.
+                    supersede=existing
+                else:
+                    fail('У вас есть незавершённая операция оплаты. Дождитесь результата или обратитесь в администрацию. Проверьте её в разделе «Мои бронирования».',409)
+        # ALL local eligibility/arrival/price checks precede any bank call or
+        # payment order insert, including retries of unbound orders.
         amount,host=gpb_quote_draft(db,u,kind,draft)
         if amount!=body.expected_amount_minor:fail('Стоимость изменилась. Обновите страницу оформления и проверьте сумму.',409)
         seconds=cancellation_seconds(booking_cancel_hours(db,host))
         if body.expected_cancellation_hours is not None and cancellation_seconds(body.expected_cancellation_hours)!=seconds:
             fail('Срок отмены изменился. Обновите страницу оформления и проверьте условия.',409)
+        if reuse and (reuse['host_organization_id']!=host or reuse['cancellation_seconds']!=seconds):
+            fail('Условия оплаты изменились. Обновите страницу оформления и проверьте условия.',409)
+        if amount>0:GPB.check_permissions()
+        if supersede:
+            db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',last_error='CHECKOUT_SUPERSEDED',
+                updated_at=clock_timestamp() WHERE id=:id AND state='AWAITING'
+                AND bank_token IS NULL AND booking_id IS NULL AND bundle_id IS NULL"""),{'id':supersede['id']})
+        if reuse:
+            if reuse['expires_at']<=scalar(db,'SELECT clock_timestamp()'):
+                db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',last_error='CHECKOUT_EXPIRED',
+                    updated_at=clock_timestamp() WHERE id=:id AND bank_token IS NULL"""),{'id':reuse['id']})
+                reuse={**reuse,'state':'FAILED'}
+                result=gpb_visible(reuse);db.commit();return result
+            result={**gpb_visible(reuse),'payment_url':GPB.hosted_url(reuse['id'])}
+            db.commit();return result
         if amount==0:
             target=gpb_create_target(db,u,kind,draft,0,host,background_tasks,commit=True)
             return {'status':'FREE',**target}
@@ -13842,10 +13823,11 @@ def gpb_start_order(body,kind,background_tasks,db,u):
           VALUES(:id,:uid,:org,:host,:identity,:req,:kind,CAST(:draft AS jsonb),:amount,:seconds,clock_timestamp()+interval '15 minutes')
           RETURNING *""",id=order_id,uid=u['id'],org=u['organization_id'],host=host,identity=identity,
           req=body.request_id,kind=kind,draft=json.dumps(draft,ensure_ascii=False),amount=amount,seconds=seconds)
-        db.commit();return {**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
+        result={**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
+        db.commit();return result
     except HTTPException:
         db.rollback();raise
-    except BankError as exc:
+    except BankError:
         db.rollback()
         fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
     except SQLAlchemyError as exc:
@@ -13879,19 +13861,21 @@ def gpb_payment_history(db:Session=Depends(db_session),u:dict=Depends(current_us
       LEFT JOIN dorm_booking.buildings qbu ON qbu.id=q.building_id
       LEFT JOIN dorm_booking.comfort_categories qc ON qc.id=q.comfort_category_id
       WHERE p.organization_id=:org AND p.identity_key=:identity
+        AND NOT (p.state='FAILED' AND COALESCE(p.last_error,'') IN ('START_REJECTED','START_UNAVAILABLE')
+          AND p.bank_token IS NULL AND p.booking_id IS NULL AND p.bundle_id IS NULL
+          AND p.authorized_at IS NULL AND p.capture_due_at IS NULL
+          AND p.rp_first_received_at IS NULL AND p.rp_acknowledged_at IS NULL
+          AND p.draft->>'checkout_request_id' IS NOT NULL)
       ORDER BY p.created_at DESC,p.id DESC""",**params)
     for p in payments:
         # Only a small fixed vocabulary of client-safe error reasons.
         code=p.pop('last_error',None)
-        start_failure=p['state']=='FAILED' and code in ('START_UNAVAILABLE','START_REJECTED')
         p['failure_code']=code if code in ('CHECKOUT_EXPIRED','BANK_DECLINED','BOOKING_UNAVAILABLE',
             'OWNER_UNAVAILABLE','CHECKOUT_EXPIRED_AFTER_HOLD','UNEXPECTED_ONE_STAGE','BANK_ALREADY_REVERSED',
-            'START_UNAVAILABLE','START_REJECTED') else None
+            'CHECKOUT_SUPERSEDED') else None
         p['history_id']='payment:'+p['order_id']
-        p['source']='START_FAILURE' if start_failure else 'PAYMENT'
-        # attempts counts repeated checkout starts only for pre-bank failures.
-        # The financial reconciliation counter is not useful to customers.
-        if not start_failure:p.pop('attempts',None)
+        p['source']='PAYMENT'
+        p.pop('attempts',None)
     return payments
 
 
@@ -14059,6 +14043,16 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
     except (HTTPException,SQLAlchemyError,ValueError) as exc:
         # Diagnostic only: same rollback, HTTP status and XML as v12.2.3.
         reason = gpb_db_code(exc) if isinstance(exc,(HTTPException,SQLAlchemyError)) else 'value_error'
+        if isinstance(exc,HTTPException):
+            detail=getattr(exc,'detail',None)
+            if isinstance(detail,str):
+                reason={
+                    'У этого логина уже есть действующая бронь без заселения.':'active_booking',
+                    'Выбранное время прибытия уже прошло. Выберите другое время.':'arrival_passed',
+                    'Это время прибытия уже занято. Выберите другое время.':'arrival_taken',
+                    'Места или участники общей заявки больше недоступны. Проверьте выбор.':'bundle_unavailable',
+                    'Нет действующего согласия всех участников':'bundle_consent_missing',
+                }.get(detail,reason)
         gpb_trace_stage(request, 'rollback')
         db.rollback()
         return gpb_cpa_reply(request,kind,False,reason,'Order unavailable')
@@ -14081,15 +14075,15 @@ def gpb_can_acknowledge_registration(order):
 @app.get('/api/gpb/paymentReg.html',include_in_schema=False)
 def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
     kind='register-payment-response'
-    if not GPB.enabled:return gpb_xml(kind,False,'Unavailable')
+    if not GPB.enabled:return gpb_cpa_reply(request,kind,False,'disabled','Unavailable')
     args=gpb_callback_fields(request)
     if not args:
-        return gpb_xml(kind,False,'Invalid request')
+        return gpb_cpa_reply(request,kind,False,'invalid_fields_or_auth','Invalid request')
     oid,token=args
     try:
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
         if not p:
-            return gpb_xml(kind,False,'Unknown transaction')
+            return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
         first=p.get('rp_first_received_at') is None
         if first:
             # The first valid RP is a wake-up signal, not payment proof.
@@ -14100,7 +14094,7 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
             # Make receipt durable even if bank or DB reconciliation times out.
             db.commit()
             p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
-            if not p:return gpb_xml(kind,False,'Unknown transaction')
+            if not p:return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
         # Reconcile on the first callback if still due, instead of sending a
         # premature error back to the bank and waiting for the worker. Repeated
         # callbacks respect the worker's backoff and row lock.
@@ -14113,11 +14107,19 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
               SET rp_acknowledged_at=COALESCE(rp_acknowledged_at,clock_timestamp())
               WHERE id=:id"""),{'id':oid})
         db.commit()
-        return gpb_xml(kind,ok,'OK' if ok else 'Checking transaction')
+        reason='registered' if ok else 'awaiting_verified_result'
+        if not ok:
+            error=p.get('last_error')
+            # Only fixed codes from our own reconciliation, never raw data.
+            if error in ('BANK_PENDING','BANK_IDENTITY_UNVERIFIED','BANK_UNAVAILABLE','BANK_SESSION_UNAVAILABLE',
+                         'BOOKING_TEMPORARILY_UNAVAILABLE','APP_RECONCILIATION_ERROR','DB_UNKNOWN') or (
+                         isinstance(error,str) and re.fullmatch(r'(DB_[A-Z0-9]{5}|APP_HTTP_[0-9]{3}|BANK_HTTP_[0-9]{3})',error)):
+                reason=reason+':'+error
+        return gpb_cpa_reply(request,kind,ok,reason,'OK' if ok else 'Checking transaction')
     except (SQLAlchemyError,HTTPException,ValueError) as exc:
         db.rollback()
         gpb_note_fault('RP',gpb_db_code(exc))
-        return gpb_xml(kind,False,'Temporary unavailable')
+        return gpb_cpa_reply(request,kind,False,gpb_db_code(exc),'Temporary unavailable')
 
 
 def gpb_update(db,p,state,error=None,**values):
@@ -14182,9 +14184,16 @@ def gpb_retry(db,p,code='BANK_PENDING'):
     local_error=(code.startswith(('DB_','APP_')) or code=='BOOKING_TEMPORARILY_UNAVAILABLE')
     if local_error:gpb_note_fault('ORDER',code)
     delay=900 if local_error else min(300,5+15*max(0,int(p.get('attempts',0))))
-    db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET attempts=attempts+1,
-        next_attempt_at=clock_timestamp()+CAST(:delay AS integer)*interval '1 second',
-        last_error=:code,updated_at=clock_timestamp() WHERE id=:id"""),
+    # A valid RP normally arrives when the bank is about to publish the
+    # authoritative result. Do not inherit a long card-entry backoff here.
+    # Limit this faster read-only window to the first two minutes after RP;
+    # network/identity/local DB failures and capture/reversal keep old backoff.
+    schedule="CAST(:delay AS integer)"
+    if code=='BANK_PENDING' and p.get('state')=='AWAITING' and p.get('bank_token') and p.get('rp_first_received_at'):
+        schedule="CASE WHEN rp_first_received_at >= clock_timestamp()-interval '120 seconds' THEN LEAST(CAST(:delay AS integer),15) ELSE CAST(:delay AS integer) END"
+    db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET attempts=attempts+1,"
+        "next_attempt_at=clock_timestamp()+("+schedule+")*interval '1 second',"
+        "last_error=:code,updated_at=clock_timestamp() WHERE id=:id"),
         {'code':code,'id':p['id'],'delay':delay})
 
 
@@ -14355,7 +14364,14 @@ def stop_gpb_payment_worker():
 def gpb_admin_payments(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u);gpb_require_enabled()
     return rows(db,"""SELECT id,booking_id,bundle_id,organization_id,host_organization_id,amount_minor,state,last_error,created_at,authorized_at,capture_due_at,updated_at
-        FROM dorm_booking.gpb_payment_orders WHERE organization_id=:org OR host_organization_id=:org ORDER BY created_at DESC LIMIT 200""",org=oid)
+        FROM dorm_booking.gpb_payment_orders
+        WHERE (organization_id=:org OR host_organization_id=:org)
+          AND NOT (state='FAILED' AND COALESCE(last_error,'') IN ('START_REJECTED','START_UNAVAILABLE')
+            AND bank_token IS NULL AND booking_id IS NULL AND bundle_id IS NULL
+            AND authorized_at IS NULL AND capture_due_at IS NULL
+            AND rp_first_received_at IS NULL AND rp_acknowledged_at IS NULL
+            AND draft->>'checkout_request_id' IS NOT NULL)
+        ORDER BY created_at DESC LIMIT 200""",org=oid)
 
 
 class NewBlock(BaseModel):
