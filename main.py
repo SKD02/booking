@@ -13732,13 +13732,69 @@ def payment_config(u:dict=Depends(current_user)):
 
 @app.post('/api/payments/gpb/start')
 def gpb_start(body:GPBStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
-    return gpb_start_order(body,'SINGLE',background_tasks,db,u)
+    return gpb_start_with_history(body,'SINGLE',background_tasks,db,u)
 
 
 @app.post('/api/payments/gpb/bundle/start')
 def gpb_start_bundle(body:GPBBundleStartIn,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
     roles(u,'STUDENT')
-    return gpb_start_order(body,'BUNDLE',background_tasks,db,u)
+    return gpb_start_with_history(body,'BUNDLE',background_tasks,db,u)
+
+
+def gpb_start_with_history(body,kind,background_tasks,db,u):
+    # Keep failed checkout starts in the same order table, as terminal FAILED
+    # rows. They never enter CPA/RP or the reconciliation queue.
+    roles(u,'STUDENT','GUEST')
+    if kind=='BUNDLE':roles(u,'STUDENT')
+    try:
+        return gpb_start_order(body,kind,background_tasks,db,u)
+    except Exception as exc:
+        try:
+            db.rollback()
+            # A zero-price booking is not a payment attempt; retain the
+            # existing positive-amount constraint and unchanged free flow.
+            if body.expected_amount_minor>0 and str(uuid.UUID(body.request_id))==body.request_id.lower():
+                code='START_UNAVAILABLE' if not isinstance(exc,HTTPException) or exc.status_code>=500 else 'START_REJECTED'
+                identity=gpb_identity(u)
+                # Reserve a separate, deterministic history key for failures.
+                # The real request_id remains available for a safe checkout
+                # retry, and a subsequent successful order remains distinct.
+                failure_req=str(uuid.uuid5(uuid.NAMESPACE_URL,'gpb-start-failure:'+identity+':'+body.request_id))
+                mode=getattr(body,'mode','EXACT_BED')
+                arrival=getattr(body,'arrival_time',None)
+                summary={'mode':mode if mode in ('EXACT_BED','QUOTA') else None,
+                         'kind':getattr(body,'kind',None),
+                         'whole_room':bool(getattr(body,'whole_room',False)),
+                         'check_in':body.check_in.isoformat(),
+                         'check_out':body.check_out.isoformat() if getattr(body,'check_out',None) else None,
+                         'arrival_time':arrival if arrival in ARRIVAL_TIMES else None,
+                         'checkout_request_id':body.request_id}
+                # The requested amount and home org are informational only:
+                # a failed precheck may not have resolved the host or price.
+                # No token, linked booking, authorized_at or capture deadline.
+                db.execute(text("""INSERT INTO dorm_booking.gpb_payment_orders AS failure
+                  (id,owner_user_id,organization_id,host_organization_id,identity_key,request_id,
+                   draft_kind,draft,amount_minor,state,attempts,last_error,expires_at)
+                  SELECT :id,:uid,:org,:org,:identity,:failure_req,:kind,CAST(:summary AS jsonb),
+                         :amount,'FAILED',1,:code,clock_timestamp()
+                  WHERE NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_payment_orders
+                    WHERE identity_key=:identity AND request_id=:req)
+                  ON CONFLICT(identity_key,request_id) DO UPDATE SET
+                    attempts=failure.attempts+1,updated_at=clock_timestamp(),last_error=EXCLUDED.last_error
+                  WHERE failure.state='FAILED' AND failure.bank_token IS NULL
+                    AND failure.booking_id IS NULL AND failure.bundle_id IS NULL
+                    AND failure.last_error IN ('START_UNAVAILABLE','START_REJECTED')
+                    AND failure.draft->>'checkout_request_id'=:req"""),
+                  {'id':secrets.token_hex(16),'uid':u['id'],'org':u['organization_id'],
+                   'identity':identity,'req':body.request_id,'failure_req':failure_req,'kind':kind,
+                   'summary':json.dumps(summary,ensure_ascii=False),
+                   'amount':body.expected_amount_minor,'code':code})
+                db.commit()
+        except Exception:
+            # History persistence must never hide the original checkout error.
+            try:db.rollback()
+            except Exception:pass
+        raise
 
 
 def gpb_start_order(body,kind,background_tasks,db,u):
@@ -13794,6 +13850,49 @@ def gpb_start_order(body,kind,background_tasks,db,u):
         fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
     except SQLAlchemyError as exc:
         db.rollback();raise wrap_db_error(exc)
+
+
+@app.get('/api/payments/gpb/mine')
+def gpb_payment_history(db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'STUDENT','GUEST')
+    params={'org':u['organization_id'],'identity':gpb_identity(u)}
+    # No financial calls or mutations: read the already durable payment orders.
+    # Linked orders are merged into their existing booking/group card by the UI.
+    # Old records retain the order even if inventory was renamed or deleted.
+    payments=rows(db,"""SELECT p.id AS order_id,p.state,p.amount_minor,p.created_at,
+        p.expires_at,p.updated_at,p.last_error,p.draft_kind,p.booking_id,p.bundle_id,p.capture_due_at,p.attempts,
+        p.draft->>'mode' AS mode,p.draft->>'kind' AS kind,
+        p.draft->>'whole_room' AS whole_room,p.draft->>'check_in' AS check_in,
+        p.draft->>'check_out' AS check_out,p.draft->>'arrival_time' AS arrival_time,
+        COALESCE(bu.name,qbu.name) AS building_name,
+        COALESCE(c.name,qc.name) AS category_name,r.room_number,b.bed_number
+      FROM dorm_booking.gpb_payment_orders p
+      LEFT JOIN dorm_booking.beds b ON (p.draft_kind='BUNDLE' OR p.draft->>'mode'='EXACT_BED')
+        AND b.organization_id=p.host_organization_id
+        AND b.id=CASE WHEN (p.draft->>'offer_id') ~ '^[0-9]{1,18}$' THEN (p.draft->>'offer_id')::bigint END
+      LEFT JOIN dorm_booking.rooms r ON r.id=b.room_id
+      LEFT JOIN dorm_booking.buildings bu ON bu.id=r.building_id
+      LEFT JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id
+      LEFT JOIN dorm_booking.quota_pools q ON p.draft_kind='SINGLE' AND p.draft->>'mode'='QUOTA'
+        AND q.organization_id=p.host_organization_id
+        AND q.id=CASE WHEN (p.draft->>'offer_id') ~ '^[0-9]{1,18}$' THEN (p.draft->>'offer_id')::bigint END
+      LEFT JOIN dorm_booking.buildings qbu ON qbu.id=q.building_id
+      LEFT JOIN dorm_booking.comfort_categories qc ON qc.id=q.comfort_category_id
+      WHERE p.organization_id=:org AND p.identity_key=:identity
+      ORDER BY p.created_at DESC,p.id DESC""",**params)
+    for p in payments:
+        # Only a small fixed vocabulary of client-safe error reasons.
+        code=p.pop('last_error',None)
+        start_failure=p['state']=='FAILED' and code in ('START_UNAVAILABLE','START_REJECTED')
+        p['failure_code']=code if code in ('CHECKOUT_EXPIRED','BANK_DECLINED','BOOKING_UNAVAILABLE',
+            'OWNER_UNAVAILABLE','CHECKOUT_EXPIRED_AFTER_HOLD','UNEXPECTED_ONE_STAGE','BANK_ALREADY_REVERSED',
+            'START_UNAVAILABLE','START_REJECTED') else None
+        p['history_id']='payment:'+p['order_id']
+        p['source']='START_FAILURE' if start_failure else 'PAYMENT'
+        # attempts counts repeated checkout starts only for pre-bank failures.
+        # The financial reconciliation counter is not useful to customers.
+        if not start_failure:p.pop('attempts',None)
+    return payments
 
 
 @app.get('/api/payments/gpb/{order_id}')
