@@ -20,6 +20,7 @@ import zipfile
 from urllib.parse import urlsplit
 from contextvars import ContextVar
 from time import perf_counter
+from threading import Lock
 import time
 import uuid
 import urllib.request
@@ -42,7 +43,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 import s3_storage
 import one_c_sync
-from gpb import GPBClient, BankError, minor_units, bank_outcome, full_release_confirmed, TOKEN_RE, ORDER_RE, cancellation_seconds, MAX_CANCELLATION_HOURS, DEFAULT_CANCELLATION_HOURS, MIN_CANCELLATION_HOURS
+from gpb import GPBClient, BankError, minor_units, bank_outcome, full_release_confirmed, partial_release_detected, TOKEN_RE, ORDER_RE, cancellation_seconds, MAX_CANCELLATION_HOURS, DEFAULT_CANCELLATION_HOURS, MIN_CANCELLATION_HOURS
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / '.env')
@@ -4057,15 +4058,40 @@ BOOKINGS_QUERY="""
 """
 
 
-def accommodation_images(db, org_id, category_id, bed_id=None):
-    # Media has exactly one target; quota pools share category images.
-    images=rows(db,"""SELECT relative_path,original_filename FROM dorm_booking.media_files
-        WHERE organization_id=:org AND (bed_id=CAST(:bed AS bigint) OR comfort_category_id=:category)
-        ORDER BY CASE WHEN bed_id IS NOT NULL THEN 0 ELSE 1 END,is_primary DESC,sort_order,id""",
-        org=org_id,category=category_id,bed=bed_id)
-    for image in images:
-        image['relative_path']=media_location(image['relative_path'])
-    return images
+def attach_accommodation_media(db, records):
+    """Single batched lookup for both bookings and payment drafts, scoped to host."""
+    if not records:return
+    images=rows(db,"""SELECT organization_id,bed_id,comfort_category_id,building_id,relative_path,original_filename
+      FROM dorm_booking.media_files WHERE organization_id=ANY(CAST(:orgs AS bigint[]))
+        AND (bed_id=ANY(CAST(:beds AS bigint[])) OR comfort_category_id=ANY(CAST(:categories AS bigint[]))
+             OR building_id=ANY(CAST(:buildings AS bigint[])))
+      ORDER BY is_primary DESC,sort_order,id""",
+      orgs=sorted({b['organization_id'] for b in records if b.get('organization_id') is not None}),
+      beds=sorted({b['bed_id'] for b in records if b.get('bed_id') is not None}),
+      categories=sorted({b['category_id'] for b in records if b.get('category_id') is not None}),
+      buildings=sorted({b['building_id'] for b in records if b.get('building_id') is not None}))
+    grouped={}
+    for m in images:
+        for field in ('bed_id','comfort_category_id','building_id'):
+            if m.get(field) is not None:
+                grouped.setdefault((m['organization_id'],field,m[field]),[]).append(m)
+    for b in records:
+        photos=[];seen=set()
+        for field,record_field,source in (('bed_id','bed_id','BED'),('comfort_category_id','category_id','CATEGORY'),('building_id','building_id','BUILDING')):
+            if b.get(record_field) is None:continue
+            for m in grouped.get((b.get('organization_id'),field,b[record_field]),[]):
+                path=media_location(m['relative_path'])
+                if path in seen:continue
+                seen.add(path);photos.append({'relative_path':path,'original_filename':m['original_filename'],'source':source})
+        b['photos']=photos
+        b['photo_url']=photos[0]['relative_path'] if photos else None
+
+
+def accommodation_images(db, org_id, category_id, bed_id=None, building_id=None):
+    records=[dict(organization_id=org_id,category_id=category_id,bed_id=bed_id,building_id=building_id)]
+    attach_accommodation_media(db,records)
+    photos=records[0]['photos']
+    return [image for image in photos if image['source']==photos[0]['source']] if photos else []
 
 
 @app.get('/api/bookings/mine')
@@ -4101,18 +4127,7 @@ def my_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
             booking['payment_cancel_allowed']=(p['state']=='HELD' and p['capture_due_at'] and
                 p['server_now']<p['capture_due_at'] and not booking['actual_check_in_at'] and
                 booking['status'] in ('PENDING_ADMIN','CONFIRMED'))
-    # Batch media lookup: no per-booking queries, and never use another organization's photos.
-    if bookings:
-        images=rows(db,"""SELECT organization_id,bed_id,comfort_category_id,relative_path,original_filename
-          FROM dorm_booking.media_files WHERE organization_id=ANY(:orgs)
-          AND (bed_id=ANY(CAST(:beds AS bigint[])) OR comfort_category_id=ANY(CAST(:categories AS bigint[])))
-          ORDER BY CASE WHEN bed_id IS NOT NULL THEN 0 ELSE 1 END,is_primary DESC,sort_order,id""",
-          orgs=list({b['organization_id'] for b in bookings}),beds=list({b['bed_id'] for b in bookings if b['bed_id'] is not None}),
-          categories=list({b['category_id'] for b in bookings}))
-        for b in bookings:
-            matched=[m for m in images if m['organization_id']==b['organization_id'] and
-                     ((m['bed_id'] is not None and m['bed_id']==b['bed_id']) or m['comfort_category_id']==b['category_id'])]
-            b['photo_url']=media_location(matched[0]['relative_path']) if matched else None
+    attach_accommodation_media(db,bookings)
     return bookings
 
 
@@ -5310,8 +5325,27 @@ def collapse_admin_bookings(records):
 
 @app.get('/api/admin/bookings')
 def admin_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
-    records=rows(db,BOOKINGS_QUERY+' WHERE bk.management_organization_id=:oid ORDER BY bk.created_at DESC,bk.id DESC',oid=org_admin(u))
-    return collapse_admin_bookings(records)
+    oid=org_admin(u)
+    records=rows(db,BOOKINGS_QUERY+' WHERE bk.management_organization_id=:oid ORDER BY bk.created_at DESC,bk.id DESC',oid=oid)
+    groups=collapse_admin_bookings(records)
+    payments=rows(db,"""SELECT booking_id,bundle_id,state,amount_minor
+        FROM dorm_booking.gpb_payment_orders WHERE (booking_id=ANY(CAST(:ids AS bigint[])) OR bundle_id=ANY(CAST(:groups AS bigint[])))""",
+        ids=[b['id'] for b in groups if not b.get('bundle_id')],groups=[b['bundle_id'] for b in groups if b.get('bundle_id')]) if groups else []
+    lookup={(('bundle',p['bundle_id']) if p['bundle_id'] else ('single',p['booking_id'])):p for p in payments}
+    for b in groups:
+        pay=lookup.get(('bundle',b['bundle_id']) if b.get('bundle_id') else ('single',b['id']))
+        active=b.get('bundle_can_cancel',False) if b.get('bundle_id') else b['status'] in ('PENDING_ADMIN','CONFIRMED')
+        members=b.get('bundle_members') or [b]
+        unused=not any(m.get('actual_check_in_at') or m['status']=='COMPLETED' for m in members)
+        b['admin_can_cancel']=bool(active and unused)
+        if pay:
+            b['payment_status']=pay['state'];b['payment_amount']=pay['amount_minor']/100
+            b['admin_refund_required']=pay['state'] in ('HELD','CAPTURE_PENDING','CAPTURED')
+            # Full group refund cannot include already consumed accommodation.
+            b['admin_can_cancel']=bool(unused and (active or (not b.get('bundle_id') and b['status']=='NO_SHOW'))
+                and (not b.get('bundle_id') or all(m['status']!='NO_SHOW' for m in members))
+                and pay['state'] in ('HELD','CAPTURE_PENDING','CAPTURED'))
+    return groups
 
 
 class PublishRequest(BaseModel):
@@ -8524,6 +8558,7 @@ def assignable_beds(booking_id:int,db:Session=Depends(db_session),u:dict=Depends
 
 class AdminBookingAction(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=1000)
+    confirm_refund: bool = False
 
 
 def _lock_residence_identity(db, person):
@@ -8615,6 +8650,21 @@ def current_accommodations(db:Session=Depends(db_session),u:dict=Depends(current
         ORDER BY bu.id,r.room_number,b.bed_number,bp.id""",**_residence_identity_params(u))
 
 
+def gpb_claim_arrival_capture(db, bid, bundle_id, oid):
+    payment=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+        WHERE (booking_id=:bid OR bundle_id=CAST(:bundle AS bigint)) FOR UPDATE""",
+        bid=bid,bundle=bundle_id)
+    if not payment:return
+    if payment['state']=='HELD':
+        if not payment.get('bank_token'):fail('Не найдена подтверждённая операция банка. Требуется сверка.',409)
+        if not GPB.enabled:fail('Платёжный сервис отключён. Завершение оплаты недоступно.',503)
+        # Capture claim becomes durable with actual arrival; worker handles POST.
+        gpb_update(db,payment,'CAPTURE_PENDING')
+        gpb_audit(db,payment,'ARRIVAL_CAPTURE','SUCCESS','CAPTURE_QUEUED')
+    elif payment['state'] not in ('CAPTURE_PENDING','CAPTURED'):
+        fail('Нельзя подтвердить заселение: платёж не подтверждён или отменяется. Проверьте его состояние.',409)
+
+
 def admin_record_arrival(db, u, bid, background_tasks):
     oid=org_admin(u)
     head=row(db,"""SELECT bk.id,bk.bundle_id,g.kind,p.id AS person_id,p.organization_id AS home_org_id,p.login,p.role
@@ -8642,6 +8692,7 @@ def admin_record_arrival(db, u, bid, background_tasks):
                 or not i['bed_id'] or i['period_status']!='ACTIVE'
                 or not i['check_in_date']<=i['today']<i['check_out_date'] for i in items):
             fail('Заселение доступно только для действующей подтверждённой брони в пределах срока проживания',409)
+        gpb_claim_arrival_capture(db,bid,head['bundle_id'],oid)
         before={i['id']:(_onec_bed_registry_row(db,i['organization_id'],i['bed_id']) or {}).get('occupancy_status') for i in items}
         relocated=_complete_previous_residences(db,u,person,[i['id'] for i in items])
         for i in items:
@@ -8667,6 +8718,35 @@ def admin_record_arrival(db, u, bid, background_tasks):
         db.rollback();raise wrap_db_error(exc)
 
 
+def gpb_admin_cancel_prepare(db, bid, bundle_id, oid, actor, confirmed):
+    """Claim full reversal/refund under payment lock; caller commits with cancellation."""
+    if bundle_id:
+        scalar(db,'SELECT id FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE',id=bundle_id)
+    members=rows(db,"""SELECT id,status,actual_check_in_at,management_organization_id FROM dorm_booking.bookings
+        WHERE (id=:bid OR bundle_id=CAST(:bundle AS bigint))
+        ORDER BY id FOR UPDATE""",bid=bid,bundle=bundle_id)
+    payment=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
+        WHERE (booking_id=:bid OR bundle_id=CAST(:bundle AS bigint)) FOR UPDATE""",
+        bid=bid,bundle=bundle_id)
+    if not payment:return None
+    if any(m['management_organization_id']!=oid for m in members):fail('Не все места заявки находятся в вашем управлении.',403)
+    if not members or any(m['actual_check_in_at'] is not None or m['status']=='COMPLETED' for m in members):
+        fail('Нельзя отменить оплаченную заявку после фактического проживания.',409)
+    if bundle_id and (any(m['status']=='NO_SHOW' for m in members) or not any(m['status'] in ('PENDING_ADMIN','CONFIRMED') for m in members)):
+        fail('Для частично исполненной или закрытой общей заявки необходима отдельная сверка.',409)
+    if not bundle_id and members[0]['status'] not in ('PENDING_ADMIN','CONFIRMED','NO_SHOW'):
+        fail('Заявка уже закрыта.',409)
+    if payment['state'] not in ('HELD','CAPTURE_PENDING','CAPTURED') or not payment['bank_token']:
+        fail('Возврат уже обрабатывается либо платёж требует сверки.',409)
+    if not confirmed:fail('Подтвердите возврат денежных средств по всей заявке.',409)
+    if not GPB.enabled:fail('Платёжный сервис отключён. Возврат не начат.',503)
+    # The existing SQL cancel guards accept RELEASE_PENDING. Explicit claim
+    # precedes status update, within the same SQL transaction. No bank call here.
+    gpb_update(db,payment,'RELEASE_PENDING')
+    gpb_audit(db,payment,'ADMIN_REFUND','SUCCESS','REFUND_QUEUED',actor_id=actor['id'])
+    return payment
+
+
 @app.post('/api/admin/bookings/{bid}/{action}')
 def admin_booking_action(bid: int, action: str,
                          body: AdminBookingAction,
@@ -8686,6 +8766,14 @@ def admin_booking_action(bid: int, action: str,
     if action == 'cancel' and not reason:
         fail('Укажите причину отмены', 422)
     bundle_id=scalar(db,'SELECT bundle_id FROM dorm_booking.bookings WHERE id=:id',id=bid)
+    payment=None
+    if action=='cancel':
+        try:
+            payment=gpb_admin_cancel_prepare(db,bid,bundle_id,oid,u,body.confirm_refund)
+        except HTTPException:
+            db.rollback();raise
+        except SQLAlchemyError as e:
+            db.rollback();raise wrap_db_error(e)
     if bundle_id:
         if action=='confirm':
             try:
@@ -8697,7 +8785,7 @@ def admin_booking_action(bid: int, action: str,
                 events=bundle_events(db,bundle_id,before,f'/api/admin/bookings/{bid}/confirm')
                 db.commit()
                 for event in events: _schedule_onec_system_event(background_tasks,event)
-                return {'ok':True}
+                return {'ok':True,**({'refund_status':'RELEASE_PENDING'} if payment else {})}
             except HTTPException:
                 db.rollback();raise
             except SQLAlchemyError as e:
@@ -8711,7 +8799,9 @@ def admin_booking_action(bid: int, action: str,
                 events=bundle_events(db,bundle_id,before,f'/api/admin/bookings/{bid}/cancel',admin_cancel=True)
                 db.commit()
                 for event in events: _schedule_onec_system_event(background_tasks,event)
-                return {'ok':True}
+                return {'ok':True,**({'refund_status':'RELEASE_PENDING'} if payment else {})}
+            except HTTPException:
+                db.rollback();raise
             except SQLAlchemyError as e:
                 db.rollback();raise wrap_db_error(e)
         # Lock parent before taking child locks; no-show follows the normal DB trigger.
@@ -8728,13 +8818,21 @@ def admin_booking_action(bid: int, action: str,
         before = _onec_bed_registry_row(db, physical_org, bed_id)
         previous_bed_status = before.get('occupancy_status') if before else None
     try:
-        scalar(db, f'SELECT dorm_booking.{names[action]}(:id,:actor)', id=bid, actor=u['id'])
+        if action=='cancel' and payment:
+            if not scalar(db,"""UPDATE dorm_booking.bookings SET status='CANCELLED',cancelled_at=clock_timestamp(),
+                cancel_reason=:reason,cancelled_by_user_id=:actor
+                WHERE id=:id AND management_organization_id=:org AND actual_check_in_at IS NULL
+                AND status IN ('PENDING_ADMIN','CONFIRMED','NO_SHOW') RETURNING id""",
+                id=bid,org=oid,reason=reason,actor=u['id']):
+                fail('Заявка уже закрыта.',409)
+        else:
+            scalar(db, f'SELECT dorm_booking.{names[action]}(:id,:actor)', id=bid, actor=u['id'])
         if bundle_id and action=='no_show':
             log(db,u,'BOOKING_NO_SHOW','bookings',bid)
             events=bundle_events(db,bundle_id,bundle_before,f'/api/admin/bookings/{bid}/no_show')
             db.commit()
             for event in events: _schedule_onec_system_event(background_tasks,event)
-            return {'ok':True}
+            return {'ok':True,**({'refund_status':'RELEASE_PENDING'} if payment else {})}
         if action == 'cancel':
             # Existing DDL function sets CANCELLED and releases the reserved bed.
             # The author and reason distinguish an administrative cancellation.
@@ -8759,7 +8857,9 @@ def admin_booking_action(bid: int, action: str,
         _store_onec_system_event(db, event)
         db.commit()
         _schedule_onec_system_event(background_tasks, event)
-        return {'ok':True}
+        return {'ok':True,**({'refund_status':'RELEASE_PENDING'} if payment else {})}
+    except HTTPException:
+        db.rollback();raise
     except SQLAlchemyError as e:
         db.rollback()
         raise wrap_db_error(e)
@@ -13606,7 +13706,7 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
        cat=category,cit=citizenship,unit=tariff['billing_unit'])
     building_photo=row(db,"SELECT name AS building_name FROM dorm_booking.buildings WHERE id=:id",id=offer['building_id']) or {}
     images=accommodation_images(db, offer['organization_id'], offer['comfort_category_id'],
-                               body.offer_id if body.mode=='EXACT_BED' else None)
+                               body.offer_id if body.mode=='EXACT_BED' else None, offer['building_id'])
     return {'tariff_id':tariff_id, 'booking_organization_id':offer['organization_id'], 'building_name':building_photo.get('building_name'),
             'photo_url':images[0]['relative_path'] if images else None,'photos':images,
             'monthly_amount':float(tariff['amount']),'tariff_unit':tariff['billing_unit'],
@@ -13824,11 +13924,17 @@ def gpb_start_order(body,kind,background_tasks,db,u):
           RETURNING *""",id=order_id,uid=u['id'],org=u['organization_id'],host=host,identity=identity,
           req=body.request_id,kind=kind,draft=json.dumps(draft,ensure_ascii=False),amount=amount,seconds=seconds)
         result={**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
+        gpb_audit(db,p,'START','INFO','ORDER_CREATED')
         db.commit();return result
     except HTTPException:
         db.rollback();raise
-    except BankError:
+    except BankError as exc:
         db.rollback()
+        try:
+            gpb_audit(db,{'identity_key':identity,'organization_id':u['organization_id']},'START','ERROR',str(exc))
+            db.commit()
+        except Exception:
+            db.rollback()
         fail('Не удалось проверить доступ к тестовому магазину Газпромбанка. Оплата не начата. Обратитесь к администратору.',503)
     except SQLAlchemyError as exc:
         db.rollback();raise wrap_db_error(exc)
@@ -13847,7 +13953,9 @@ def gpb_payment_history(db:Session=Depends(db_session),u:dict=Depends(current_us
         p.draft->>'whole_room' AS whole_room,p.draft->>'check_in' AS check_in,
         p.draft->>'check_out' AS check_out,p.draft->>'arrival_time' AS arrival_time,
         COALESCE(bu.name,qbu.name) AS building_name,
-        COALESCE(c.name,qc.name) AS category_name,r.room_number,b.bed_number
+        COALESCE(c.name,qc.name) AS category_name,r.room_number,b.bed_number,
+        p.host_organization_id AS organization_id,COALESCE(bu.id,qbu.id) AS building_id,
+        COALESCE(c.id,qc.id) AS category_id,b.id AS bed_id
       FROM dorm_booking.gpb_payment_orders p
       LEFT JOIN dorm_booking.beds b ON (p.draft_kind='BUNDLE' OR p.draft->>'mode'='EXACT_BED')
         AND b.organization_id=p.host_organization_id
@@ -13867,6 +13975,7 @@ def gpb_payment_history(db:Session=Depends(db_session),u:dict=Depends(current_us
           AND p.rp_first_received_at IS NULL AND p.rp_acknowledged_at IS NULL
           AND p.draft->>'checkout_request_id' IS NOT NULL)
       ORDER BY p.created_at DESC,p.id DESC""",**params)
+    attach_accommodation_media(db,payments)
     for p in payments:
         # Only a small fixed vocabulary of client-safe error reasons.
         code=p.pop('last_error',None)
@@ -14007,39 +14116,53 @@ def gpb_cpa_reply(request, kind, ok, reason, description='OK', order=None):
 @app.get('/api/gpb/checkAvail.html',include_in_schema=False)
 def gpb_check_available(request:Request,db:Session=Depends(db_session)):
     kind='payment-avail-response'
+    p=None
+    def reply(ok,reason,description='OK',order=None):
+        # Do not commit any quote/availability side-effects on rejection.
+        if not ok and not p and reason!='disabled':
+            gpb_audit_unbound(db,'CPA',reason)
+        if p and not ok:
+            db.rollback()
+            try:
+                gpb_audit(db,p,'CPA','ERROR',reason)
+                db.commit()
+            except Exception:
+                db.rollback()
+        return gpb_cpa_reply(request,kind,ok,reason,description,order)
     gpb_trace_stage(request, 'validate')
-    if not GPB.enabled:return gpb_cpa_reply(request,kind,False,'disabled','Unavailable')
+    if not GPB.enabled:return reply(False,'disabled','Unavailable')
     args=gpb_callback_fields(request)
-    if not args:return gpb_cpa_reply(request,kind,False,'invalid_fields_or_auth','Invalid request')
+    if not args:return reply(False,'invalid_fields_or_auth','Invalid request')
     oid,token=args
     try:
         gpb_trace_stage(request, 'db_order_lock')
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id FOR UPDATE",id=oid)
         if not p:
-            return gpb_cpa_reply(request,kind,False,'order_not_found','Order unavailable')
+            return reply(False,'order_not_found','Order unavailable')
         if p['state']!='AWAITING':
-            return gpb_cpa_reply(request,kind,False,'order_not_awaiting','Order unavailable')
+            return reply(False,'order_not_awaiting','Order unavailable')
         if p['expires_at']<=scalar(db,'SELECT clock_timestamp()'):
-            return gpb_cpa_reply(request,kind,False,'order_expired','Order unavailable')
+            return reply(False,'order_expired','Order unavailable')
         if p['bank_token'] not in (None,token):
-            return gpb_cpa_reply(request,kind,False,'token_mismatch','Order unavailable')
+            return reply(False,'token_mismatch','Order unavailable')
         if p['bank_token']==token:
-            return gpb_cpa_reply(request,kind,True,'already_bound',order=p)
+            return reply(True,'already_bound',order=p)
         gpb_trace_stage(request, 'db_user')
         user=gpb_user(db,p)
-        if not user:return gpb_cpa_reply(request,kind,False,'user_unavailable','Order unavailable')
+        if not user:return reply(False,'user_unavailable','Order unavailable')
         # Recheck all server-side booking conditions and price, never read amount
         # or bed identifiers from the browser or the callback.
         gpb_trace_stage(request, 'quote_and_arrival')
         amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'])
         if amount!=p['amount_minor'] or host!=p['host_organization_id']:
-            return gpb_cpa_reply(request,kind,False,'price_or_provider_changed','Price or provider changed')
+            return reply(False,'price_or_provider_changed','Price or provider changed')
         gpb_trace_stage(request, 'db_bind_token')
         db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET bank_token=:token,
             updated_at=clock_timestamp(),next_attempt_at=clock_timestamp() WHERE id=:id"""),{'token':token,'id':oid})
         gpb_trace_stage(request, 'db_commit')
+        gpb_audit(db,{**p,'bank_token':token},'CPA','SUCCESS','accepted')
         db.commit()
-        return gpb_cpa_reply(request,kind,True,'accepted',order=p)
+        return reply(True,'accepted',order=p)
     except (HTTPException,SQLAlchemyError,ValueError) as exc:
         # Diagnostic only: same rollback, HTTP status and XML as v12.2.3.
         reason = gpb_db_code(exc) if isinstance(exc,(HTTPException,SQLAlchemyError)) else 'value_error'
@@ -14052,10 +14175,17 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
                     'Это время прибытия уже занято. Выберите другое время.':'arrival_taken',
                     'Места или участники общей заявки больше недоступны. Проверьте выбор.':'bundle_unavailable',
                     'Нет действующего согласия всех участников':'bundle_consent_missing',
+                    'У этого логина уже есть действующая бронь без заселения. Сначала отмените её или заселитесь.':'active_booking',
+                    'Это место уже забронировано на выбранные даты или сейчас недоступно':'bed_unavailable',
+                    'Данное место недоступно для указанного пользователя':'bed_unavailable',
+                    'Место недоступно':'bed_unavailable',
+                    'Для пользователя не настроен подходящий тариф':'tariff_unavailable',
+                    'Нет общего подходящего тарифа или периода проживания для всех выбранных мест.':'bundle_tariff_unavailable',
+                    'Совместное бронирование доступно только студентам одного пола':'gender_mismatch',
                 }.get(detail,reason)
         gpb_trace_stage(request, 'rollback')
         db.rollback()
-        return gpb_cpa_reply(request,kind,False,reason,'Order unavailable')
+        return reply(False,reason,'Order unavailable')
 
 
 def gpb_can_acknowledge_registration(order):
@@ -14078,11 +14208,13 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
     if not GPB.enabled:return gpb_cpa_reply(request,kind,False,'disabled','Unavailable')
     args=gpb_callback_fields(request)
     if not args:
+        gpb_audit_unbound(db,'RP','invalid_fields_or_auth')
         return gpb_cpa_reply(request,kind,False,'invalid_fields_or_auth','Invalid request')
     oid,token=args
     try:
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
         if not p:
+            gpb_audit_unbound(db,'RP','unknown_transaction')
             return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
         first=p.get('rp_first_received_at') is None
         if first:
@@ -14092,6 +14224,7 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
                   next_attempt_at=CASE WHEN state='AWAITING' THEN clock_timestamp() ELSE next_attempt_at END
               WHERE id=:id"""),{'id':oid})
             # Make receipt durable even if bank or DB reconciliation times out.
+            gpb_audit(db,{**p,'rp_first_received_at':True},'RP','INFO','received')
             db.commit()
             p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
             if not p:return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
@@ -14106,6 +14239,7 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
             db.execute(text("""UPDATE dorm_booking.gpb_payment_orders
               SET rp_acknowledged_at=COALESCE(rp_acknowledged_at,clock_timestamp())
               WHERE id=:id"""),{'id':oid})
+        gpb_audit(db,{**p,'rp_acknowledged_at':True if ok else p.get('rp_acknowledged_at')},'RP','SUCCESS' if ok else 'INFO','registered' if ok else 'awaiting_verified_result')
         db.commit()
         reason='registered' if ok else 'awaiting_verified_result'
         if not ok:
@@ -14122,6 +14256,100 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
         return gpb_cpa_reply(request,kind,False,gpb_db_code(exc),'Temporary unavailable')
 
 
+def gpb_audit(db,p,stage,result,code,*,actor_id=None):
+    """Best-effort persistent diagnostics; no secrets, raw XML, PAN or bank token."""
+    try:
+        # Only server-generated stage/result codes; no raw exception text.
+        code=code if isinstance(code,str) and re.fullmatch(r'[A-Za-z0-9_:]{1,100}',code) else 'UNKNOWN'
+        stage=stage if stage in ('START','CPA','RP','STATE','RETRY','ARRIVAL_CAPTURE','ADMIN_REFUND') else 'STATE'
+        p=p or {}
+        oid=p.get('id')
+        identity=p.get('identity_key','')
+        login=identity.rsplit(':',1)[-1] if identity.startswith('student:') else None
+        error=p.get('last_error')
+        error=error if isinstance(error,str) and re.fullmatch(r'[A-Za-z0-9_:]{1,100}',error) else None
+        details={'order_id':oid,'reason':code,'stage':stage,'state':p.get('state'),
+                 'last_error':error,'bank_token_bound':bool(p.get('bank_token')),
+                 'rp_received':bool(p.get('rp_first_received_at')),
+                 'rp_acknowledged':bool(p.get('rp_acknowledged_at')),
+                 'next_attempt_at':str(p['next_attempt_at']) if p.get('next_attempt_at') else None,
+                 'attempts':p.get('attempts'),'draft_kind':p.get('draft_kind'),
+                 'host_organization_id':p.get('host_organization_id'),'student_login':login,
+                 'booking_id':p.get('booking_id'),'bundle_id':p.get('bundle_id')}
+        explanations={'ORDER_CREATED':'Заказ создан, ожидается CPA банка',
+            'accepted':'CPA: обработчик сформировал положительный ответ',
+            'already_bound':'CPA: повторный запрос для уже связанной операции',
+            'order_expired':'Истёк срок оформления заказа',
+            'active_booking':'У пользователя уже имеется действующая бронь',
+            'arrival_passed':'Время прибытия уже прошло',
+            'arrival_taken':'Время прибытия уже занято',
+            'bundle_unavailable':'Места или участники общей заявки недоступны',
+            'bundle_consent_missing':'Нет согласия участников общей заявки',
+            'user_unavailable':'Пользователь неактивен или не найден',
+            'price_or_provider_changed':'Изменилась сумма или организация размещения',
+            'token_mismatch':'Несовпадение идентификатора операции',
+            'order_not_awaiting':'Заказ уже не ожидает оплаты',
+            'received':'RP: уведомление получено, результат ещё проверяется',
+            'invalid_fields_or_auth':'Входящий запрос содержит неверные параметры или не прошёл авторизацию',
+            'order_not_found':'Заказ для CPA не найден',
+            'unknown_transaction':'Не найдена связь заказа и операции банка',
+            'bed_unavailable':'Место недоступно на выбранные даты',
+            'tariff_unavailable':'Нет подходящего тарифа',
+            'bundle_tariff_unavailable':'Нет общего тарифа или периода для выбранных мест',
+            'gender_mismatch':'Не выполнено условие совместного размещения',
+            'registered':'RP: подтверждена регистрация операции в системе',
+            'awaiting_verified_result':'RP: результат банка ещё не подтверждён системой',
+            'CAPTURE_QUEUED':'Заселение: назначено завершение оплаты',
+            'REFUND_QUEUED':'Администратор подтвердил отмену и возврат',
+            'FAILED:CHECKOUT_EXPIRED':'Срок оформления завершён без привязанной операции банка',
+            'FAILED:BANK_DECLINED':'Банк не подтвердил оплату',
+            'BANK_RESULT:AUTHENTICATION_FAILED':'Банк сообщил об ошибке аутентификации карты',
+            'BANK_RESULT:CPA_FAILED':'Банк сообщил об ошибке взаимодействия с магазином',
+            'HELD':'Заморозка подтверждена, заявка сохранена',
+            'CAPTURE_PENDING':'Ожидается завершение оплаты',
+            'CAPTURED':'Списание подтверждено банком',
+            'RELEASE_PENDING':'Ожидается отмена платежа или возврат',
+            'RELEASED':'Отмена платежа или возврат подтверждены банком'}
+        message='GPB '+stage+': '+code+' · '+explanations.get(code,'Проверить код операции')+(' · '+error if error and code!=error else '')+(' · '+oid if oid else '')+(' · '+login if login else '')
+        event='GPB_'+stage
+        # Avoid exhausting logs during repeated RP/worker retries; successful
+        # transitions are separately recorded, even if they occur close together.
+        with db.begin_nested():
+            db.execute(text("""INSERT INTO dorm_booking.activity_logs
+                (organization_id,actor_user_id,event_type,entity_type,entity_id,result,message,details)
+                SELECT :org,:actor,:event,'gpb_payment_orders',NULL,:result,:message,CAST(:details AS jsonb)
+                WHERE NOT EXISTS (SELECT 1 FROM dorm_booking.activity_logs l
+                  WHERE l.event_type=:event AND l.created_at>clock_timestamp()-interval '30 minutes'
+                    AND l.message=:message)"""),
+                {'org':p.get('host_organization_id') or p.get('organization_id'),'actor':actor_id,
+                 'event':event,'result':result,'message':message,'details':json.dumps(details,ensure_ascii=False)})
+    except Exception:
+        # A logging problem must not roll back a payment or delay its bank response.
+        return
+
+
+_gpb_unbound_audit_times={}
+_gpb_unbound_audit_lock=Lock()
+
+def gpb_audit_unbound(db, stage, reason):
+    # No trusted order context: aggregate by fixed reason only, at most once in
+    # thirty minutes per process; never persist supplied IDs or query parameters.
+    if stage not in ('CPA','RP'):return
+    if reason not in ('invalid_fields_or_auth','order_not_found','unknown_transaction'):
+        reason='callback_unavailable'
+    key=(stage,reason)
+    with _gpb_unbound_audit_lock:
+        now=perf_counter()
+        if now-_gpb_unbound_audit_times.get(key,-1801)<1800:return
+        _gpb_unbound_audit_times[key]=now
+    try:
+        db.rollback()
+        gpb_audit(db,None,stage,'ERROR',reason)
+        db.commit()
+    except Exception:
+        db.rollback()
+
+
 def gpb_update(db,p,state,error=None,**values):
     # Only the fixed transition fields below may be changed; no dynamic client input.
     allowed={'authorized_at','capture_due_at','booking_id','bundle_id'}
@@ -14135,6 +14363,7 @@ def gpb_update(db,p,state,error=None,**values):
     db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET state=:state,last_error=:error,updated_at=clock_timestamp(),"
                     "next_attempt_at="+schedule+(', '+fields if fields else '')+" WHERE id=:id"),
                {'state':state,'error':error,'id':p['id'],**values})
+    gpb_audit(db,{**p,**values,'state':state},'STATE','ERROR' if state in ('FAILED','REVIEW') else 'INFO',state+(':'+error if error else ''))
 
 
 def gpb_sqlstate(exc):
@@ -14195,6 +14424,8 @@ def gpb_retry(db,p,code='BANK_PENDING'):
         "next_attempt_at=clock_timestamp()+("+schedule+")*interval '1 second',"
         "last_error=:code,updated_at=clock_timestamp() WHERE id=:id"),
         {'code':code,'id':p['id'],'delay':delay})
+    if p.get('last_error')!=code or int(p.get('attempts',0))%12==0:
+        gpb_audit(db,p,'RETRY','INFO' if code in ('BANK_PENDING','CAPTURE_CONFIRMATION_PENDING','RELEASE_CONFIRMATION_PENDING') else 'ERROR',code)
 
 
 def gpb_process_due(db,p):
@@ -14237,13 +14468,19 @@ def gpb_reconcile_order(db,p):
         # A forged callback or unrelated transaction can never authorize a booking.
         gpb_retry(db,p,'BANK_IDENTITY_UNVERIFIED');return
     outcome=bank_outcome(details)
+    if state in ('AWAITING','CAPTURE_PENDING','RELEASE_PENDING') and partial_release_detected(details,p['amount_minor']):
+        gpb_update(db,p,'REVIEW','PARTIAL_REFUND_NEEDS_RECONCILIATION');return
     if state in ('AWAITING','RELEASE_PENDING') and (full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED'):
         gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
     if outcome in ('HELD','CAPTURED') and not GPB.matching_amount(details,p):
         gpb_note_fault('ORDER','AMOUNT_OR_CURRENCY_MISMATCH')
         gpb_update(db,p,'REVIEW','AMOUNT_OR_CURRENCY_MISMATCH');return
     if state=='AWAITING':
-        if outcome=='FAILED':gpb_update(db,p,'FAILED','BANK_DECLINED');return
+        if outcome=='FAILED':
+            reason=details.get('extendedCode')
+            safe=reason if reason in ('CPA_FAILED','AUTHENTICATION_FAILED','DECLINED','INSUFFICIENT_FUNDS') else 'BANK_DECLINED'
+            gpb_audit(db,p,'STATE','ERROR','BANK_RESULT:'+safe)
+            gpb_update(db,p,'FAILED','BANK_DECLINED');return
         if outcome=='RELEASED' or full_release_confirmed(details,p['amount_minor']):
             gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
         if outcome=='CAPTURED':

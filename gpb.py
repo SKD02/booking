@@ -218,3 +218,18 @@ def full_release_confirmed(details,amount):
         refunds=details.get('refunds') or []
         return sum(Decimal(str(r.get('amount',0))) for r in refunds if r.get('status')=='SUCCESS' and r.get('action') in ('REVERSAL','REFUND'))>=Decimal(amount)
     except Exception:return False
+
+
+def partial_release_detected(details,amount):
+    """Known partial refund must be reconciled, not followed by a full refund."""
+    try:
+        # Bank may provide an aggregate or individual refund records; do not sum
+        # both representations of the same money.
+        total=Decimal(str(details.get('refundAmount') or 0))
+        refunds=details.get('refunds') or []
+        per_item=sum((Decimal(str(r.get('amount') or 0)) for r in refunds
+                      if r.get('status')=='SUCCESS' and r.get('action') in ('REVERSAL','REFUND')),Decimal(0))
+        total=max(total,per_item)
+        return total.is_finite() and Decimal(0)<total<Decimal(amount)
+    except (ValueError,TypeError,ArithmeticError,AttributeError):
+        return False
