@@ -43,6 +43,7 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 import s3_storage
 import one_c_sync
+from gpb_callback_diagnostics import CallbackDiagnostics, bank_fingerprint
 from gpb import GPBClient, BankError, minor_units, bank_outcome, full_release_confirmed, partial_release_detected, TOKEN_RE, ORDER_RE, cancellation_seconds, MAX_CANCELLATION_HOURS, DEFAULT_CANCELLATION_HOURS, MIN_CANCELLATION_HOURS
 
 ROOT = Path(__file__).resolve().parent
@@ -395,7 +396,7 @@ def should_audit_success(request: Request):
         return True
     return bool(AUDIT_LOG_READS and getattr(request.state,'audit_actor',None)
         and path not in ('/api/health','/api/me','/api/session','/api/workspace/pending-counts',
-                         '/api/platform/logs','/api/admin/logs','/api/admin/partners'))
+                         '/api/platform/logs','/api/platform/gpb/diagnostics','/api/admin/logs','/api/admin/partners'))
 
 
 @app.middleware('http')
@@ -13352,6 +13353,9 @@ def platform_logs(query:Optional[str]=None, result:Optional[str]=None,
             l.details->>'attempted_login' ILIKE :search OR
             l.details->>'actor_login' ILIKE :search OR
             l.details->>'request_id' = :exact_search OR
+            l.details->>'trace_id' = :exact_search OR
+            l.details->>'order_id' = :exact_search OR
+            l.details->>'bank_fingerprint' = :exact_search OR
             coalesce(o.short_name,'') ILIKE :search OR
             CAST(l.id AS text) = :exact_search)''')
         params.update(search='%'+query.strip()[:120]+'%',exact_search=query.strip()[:120])
@@ -13377,6 +13381,55 @@ def platform_logs(query:Optional[str]=None, result:Optional[str]=None,
     event_types=[r['event_type'] for r in rows(db,
         'SELECT DISTINCT event_type FROM dorm_booking.activity_logs ORDER BY event_type')]
     return {'items':data,'total':total or 0,'offset':offset,'limit':limit,'event_types':event_types}
+
+
+@app.get('/api/platform/gpb/diagnostics')
+def platform_gpb_diagnostics(hours:int=24, query:Optional[str]=None,
+                  stage:Optional[str]=None, limit:int=100, offset:int=0,
+                  db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    roles(u,'PLATFORM_ADMIN')
+    if hours not in (1,6,24,72,168) or not 1<=limit<=200 or offset<0:
+        fail('Недопустимый диапазон журнала',422)
+    if stage not in (None,'ALL','CPA','RP','START','STATE','RETRY','ERROR'):
+        fail('Недопустимый этап журнала',422)
+    params={'hours':hours,'limit':limit,'offset':offset}
+    filters=["l.created_at>=clock_timestamp()-CAST(:hours AS integer)*interval '1 hour'","left(l.event_type,4)='GPB_'"]
+    if query and query.strip():
+        q=query.strip()[:120]
+        # Bound search values only; no raw bank tokens are needed.
+        params.update(q=q,search='%'+q+'%')
+        filters.append("""(l.details->>'order_id'=:q OR l.details->>'trace_id'=:q
+            OR l.details->>'bank_fingerprint'=:q OR l.details->>'student_login' ILIKE :search
+            OR l.message ILIKE :search)""")
+    if stage in ('CPA','RP'):
+        params['stage']=stage
+        filters.append("(l.details->>'callback'=:stage OR l.event_type='GPB_'||:stage)")
+    elif stage in ('START','STATE','RETRY'):
+        params['event']='GPB_'+stage;filters.append('l.event_type=:event')
+    elif stage=='ERROR':
+        filters.append("l.result='ERROR'")
+    where=' AND '.join(filters)
+    data=rows(db,"""SELECT l.id,l.created_at,l.event_type,l.result,l.message,l.details
+        FROM dorm_booking.activity_logs l WHERE """+where+
+        " ORDER BY l.created_at DESC,l.id DESC LIMIT :limit OFFSET :offset",**params)
+    total=scalar(db,'SELECT count(*) FROM dorm_booking.activity_logs l WHERE '+where,**params)
+    # A short checkout list is independent of the audit write: successfully
+    # created orders can be located even if a callback never reached FastAPI.
+    order_params={'hours':hours}
+    order_filter=''
+    if query and ORDER_RE.fullmatch(query.strip()):
+        order_filter=' AND id=:order_id';order_params['order_id']=query.strip()
+    elif query and query.strip():
+        order_filter=' AND (identity_key ILIKE :search OR id=:exact)'
+        order_params.update(search='%'+query.strip()[:120]+'%',exact=query.strip()[:120])
+    orders=rows(db,"""SELECT id,state,draft_kind,amount_minor,created_at,updated_at,
+         bank_token IS NOT NULL AS bank_token_bound,rp_first_received_at,rp_acknowledged_at,
+         booking_id,bundle_id,attempts,last_error
+        FROM dorm_booking.gpb_payment_orders
+        WHERE created_at>=clock_timestamp()-CAST(:hours AS integer)*interval '1 hour'"""+order_filter+
+        " ORDER BY created_at DESC,id DESC LIMIT 50",**order_params)
+    return {'items':data,'total':total or 0,'offset':offset,'limit':limit,'orders':orders,
+            'writer':gpb_callback_diagnostics.status(),'server_time':datetime.now(timezone.utc).isoformat()}
 
 
 class GuestRequest(BaseModel):
@@ -13750,22 +13803,28 @@ def gpb_user(db, order):
       id=order['owner_user_id'],org=order['organization_id'])
 
 
-def gpb_quote_order(db,u,body):
+def gpb_quote_order(db,u,body,request=None):
+    if request is not None:gpb_trace_stage(request,'quote_permission')
     require_student_booking_permission(db,u,lock=True)
     if body.mode not in ('EXACT_BED','QUOTA'): fail('Неверный способ бронирования',422)
+    if request is not None:gpb_trace_stage(request,'quote_active_booking')
     if u['role']=='STUDENT':
         if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings bk
           JOIN dorm_booking.users p ON p.id=bk.person_user_id
           WHERE p.organization_id=:org AND lower(p.login)=lower(:login) AND p.role='STUDENT'
           AND bk.status IN ('PENDING_ADMIN','CONFIRMED') AND bk.actual_check_in_at IS NULL)""",org=u['organization_id'],login=u['login']):
             fail('У этого логина уже есть действующая бронь без заселения.',409)
+    if request is not None:gpb_trace_stage(request,'quote_rate')
     q=quote(QuoteInput(mode=body.mode,offer_id=body.offer_id,check_in=body.check_in,check_out=body.check_out,
                        student_card_id=body.student_card_id),db,u)
+    if request is not None:gpb_trace_stage(request,'quote_offer')
     building_id=require_guest_offer(db,u,body.mode,body.offer_id)
     if u['role']=='GUEST':
+        if request is not None:gpb_trace_stage(request,'quote_guest_period')
         finish,_=booking_period_for_person(db,u,body.check_in,body.check_out,
                                         host_org_id=partner_host_id(db,u,building_id))
         validate_guest_booking_period(db,u,body.check_in,finish,body.guest_access_id)
+    if request is not None:gpb_trace_stage(request,'quote_arrival_slot')
     reserve_arrival_slot(db,arrival_organization(db,building_id),body.check_in,body.arrival_time)
     return minor_units(q['booking_amount']),q['booking_organization_id']
 
@@ -13776,11 +13835,12 @@ def gpb_draft_model(kind,draft):
     raise ValueError('Unknown payment draft')
 
 
-def gpb_quote_draft(db,u,kind,draft):
+def gpb_quote_draft(db,u,kind,draft,request=None):
     body=gpb_draft_model(kind,draft)
-    if kind=='SINGLE':return gpb_quote_order(db,u,body)
+    if kind=='SINGLE':return gpb_quote_order(db,u,body) if request is None else gpb_quote_order(db,u,body,request)
     roles(u,'STUDENT')
     # Preview uses the same login → arrival → bed lock ordering as actual creation.
+    if request is not None:gpb_trace_stage(request,'quote_bundle')
     q=bundle_reserve(db,body,u,preview=True,validate_arrival=True)
     if not q['ready']:fail('Места или участники общей заявки больше недоступны. Проверьте выбор.',409)
     return minor_units(q['booking_amount']),q['booking_organization_id']
@@ -14020,28 +14080,72 @@ def gpb_xml(kind,ok,description='OK',order=None):
 def gpb_basic_valid(request):
     if not GPB.callback_user:return True
     expected='Basic '+base64.b64encode((GPB.callback_user+':'+GPB.callback_password).encode()).decode()
-    return hmac.compare_digest(request.headers.get('authorization',''),expected)
+    return hmac.compare_digest(request.headers.get('authorization','').encode('utf-8'),expected.encode('utf-8'))
+
+
+def gpb_diag_call(action,trace):
+    try:
+        return getattr(gpb_callback_diagnostics,action)(trace)
+    except Exception:
+        # Diagnostic code cannot affect payment processing.
+        try:gpb_callback_diagnostics.note_internal_failure()
+        except Exception:pass
+        return False
 
 
 def gpb_callback_fields(request):
-    # No raw callback body, masked card, signature or query is recorded.
+    # Record only presence/count, booleans and one-way fingerprint; never values,
+    # credentials, card fields, headers, raw query, body or XML.
     q=request.query_params
-    for key in ('o.order_id','merch_id','trx_id'):
-        if len(q.getlist(key))!=1:return None
+    counts={label:('missing' if not q.getlist(key) else
+                   'single' if len(q.getlist(key))==1 else 'duplicate')
+            for label,key in (('order_id','o.order_id'),('merchant_id','merch_id'),('transaction_id','trx_id'))}
     oid,merchant,token=q.get('o.order_id'),q.get('merch_id'),q.get('trx_id')
-    if not (gpb_basic_valid(request) and ORDER_RE.fullmatch(oid or '') and
-            hmac.compare_digest(merchant or '',GPB.merchant) and TOKEN_RE.fullmatch(token or '')):
+    auth=gpb_basic_valid(request)
+    merchant_match=hmac.compare_digest((merchant or '').encode('utf-8'),GPB.merchant.encode('utf-8'))
+    order_valid=bool(ORDER_RE.fullmatch(oid or ''))
+    token_valid=bool(TOKEN_RE.fullmatch(token or ''))
+    trace=getattr(request.state,'gpb_callback_trace',None)
+    if trace is not None:
+        trace['checks']={'field_counts':counts,'merchant_match':merchant_match,
+            'basic_auth':('not_configured' if not GPB.callback_user else 'passed' if auth else 'failed'),
+            'order_format_valid':order_valid,'transaction_format_valid':token_valid}
+        # Only a one-way fingerprint, even for an authenticated request.
+        if auth and merchant_match and token_valid and counts['transaction_id']=='single':
+            trace['bank_fingerprint']=bank_fingerprint(token)
+        gpb_diag_call('progress',trace)
+    if not (all(v=='single' for v in counts.values()) and auth and merchant_match and order_valid and token_valid):
         return None
     return oid,token
 
 
-# Optional, short-lived diagnostic of inbound bank requests only.
-# No query string, credentials, bank tokens, order IDs, IPs or XML bodies.
+# Console trace is optional. Persistent audit is independent of it and of
+# booking/financial transactions. Can be disabled without changing payment logic.
 GPB_CALLBACK_TRACE = os.environ.get('GPB_CALLBACK_TRACE', '').strip().lower() == 'true'
+GPB_PLATFORM_DIAGNOSTICS = os.environ.get('GPB_PLATFORM_DIAGNOSTICS', 'true').strip().lower() in ('true','1','yes')
+gpb_callback_diagnostics=CallbackDiagnostics(enabled=GPB_PLATFORM_DIAGNOSTICS)
 _GPB_CALLBACK_PATHS = {
     '/gpb/checkAvail.html': 'CPA', '/api/gpb/checkAvail.html': 'CPA',
     '/gpb/paymentReg.html': 'RP', '/api/gpb/paymentReg.html': 'RP',
 }
+
+
+_gpb_audit_engine=None
+
+def gpb_write_callback_events(batch):
+    # Independent connection and transaction. Called ONLY by the bounded
+    # diagnostic writer, never by the bank callback, no financial API calls.
+    global _gpb_audit_engine
+    if _gpb_audit_engine is None:
+        _gpb_audit_engine=create_engine(DATABASE_URL,pool_pre_ping=True,future=True,
+            pool_size=1,max_overflow=0,pool_timeout=2,connect_args={'connect_timeout':3})
+    records=[{**entry,'details':json.dumps(entry['details'],ensure_ascii=False)} for entry in batch]
+    with _gpb_audit_engine.begin() as connection:
+        connection.execute(text("SET LOCAL statement_timeout = '2s'"))
+        connection.execute(text("SET LOCAL lock_timeout = '500ms'"))
+        connection.execute(text("""INSERT INTO dorm_booking.activity_logs
+            (organization_id,actor_user_id,event_type,entity_type,entity_id,result,message,details,created_at)
+            VALUES(NULL,NULL,:event,'gpb_payment_orders',NULL,:result,:message,CAST(:details AS jsonb),:created_at)"""),records)
 
 
 class GPBCallbackTraceMiddleware:
@@ -14049,67 +14153,119 @@ class GPBCallbackTraceMiddleware:
         self.app = app
 
     async def __call__(self, scope, receive, send):
-        kind = _GPB_CALLBACK_PATHS.get(scope.get('path'))
-        if not GPB_CALLBACK_TRACE or scope.get('type') != 'http' or not kind:
+        path=scope.get('path','')
+        kind=_GPB_CALLBACK_PATHS.get(path)
+        exact=kind is not None
+        expected=path if exact else next((p for p in _GPB_CALLBACK_PATHS if p.lower()==path.rstrip('/').lower()),None)
+        if not kind and expected:kind=_GPB_CALLBACK_PATHS[expected]
+        if not kind and path.lower().startswith(('/gpb/','/api/gpb/')):kind='UNKNOWN'
+        if scope.get('type') != 'http' or not kind or not (GPB_CALLBACK_TRACE or gpb_callback_diagnostics.enabled):
             await self.app(scope, receive, send)
             return
-        trace = {
-            'id': secrets.token_hex(6), 'started': perf_counter(),
-            'stage': 'ingress', 'stage_at': perf_counter(), 'timings': [],
-            'result': 'not_set', 'code': '-',
-        }
-        scope.setdefault('state', {})['gpb_callback_trace'] = trace
-        status = '-'
-        sent_body = False
-        error = '-'
-        unexpected_method = scope.get('method') != 'GET'
-        logger.warning('GPB CALLBACK received id=%s kind=%s method=%s', trace['id'], kind,
-                       'OTHER' if unexpected_method else 'GET')
+        started=perf_counter()
+        method=scope.get('method')
+        trace={'id':secrets.token_hex(6),'kind':kind,'path':expected or 'unrecognized_gpb_path',
+               'path_exact':exact,
+               'method':method if method in ('GET','POST','HEAD','OPTIONS') else 'OTHER',
+               'started':started,'stage':'ingress','stage_at':started,'stage_times_ms':[],
+               'result':'not_set','code':'-','http_status':None,'response_started':False,
+               'body_sent':False,'body_bytes':0,'elapsed_ms':0}
+        scope.setdefault('state',{})['gpb_callback_trace']=trace
+        trace['persist']=gpb_diag_call('begin',trace)
+        if GPB_CALLBACK_TRACE:
+            logger.warning('GPB CALLBACK received id=%s kind=%s method=%s',trace['id'],kind,trace['method'])
 
         async def traced_send(message):
-            nonlocal status, sent_body
-            if message.get('type') == 'http.response.start':
-                status = message.get('status', '-')
-            await send(message)
-            if message.get('type') == 'http.response.body' and not message.get('more_body', False):
-                sent_body = True
+            if message.get('type')=='http.response.start':
+                trace['http_status']=message.get('status')
+                for k,v in message.get('headers',()):
+                    if k.lower()==b'location':trace['redirect_location_present']=True
+                    if k.lower()==b'content-type':
+                        value=v.split(b';',1)[0].strip().lower()
+                        trace['content_type']=value.decode('ascii') if value in (
+                            b'application/xml',b'text/xml',b'application/json',b'text/plain',b'text/html') else 'other'
+                # Header accepted by ASGI, not proof of receipt at the bank.
+                await send(message)
+                trace['response_started']=True
+            elif message.get('type')=='http.response.body':
+                await send(message)
+                trace['body_bytes']+=len(message.get('body',b''))
+                if not message.get('more_body',False):trace['body_sent']=True
+            else:
+                await send(message)
 
+        error='-'
         try:
-            await self.app(scope, receive, traced_send)
+            await self.app(scope,receive,traced_send)
         except BaseException as exc:
-            error = type(exc).__name__
+            error=type(exc).__name__
+            trace['exception_type']=error if error in ('ValueError','TypeError','KeyError','CancelledError',
+                'TimeoutError','ConnectionError','RuntimeError','HTTPException','SQLAlchemyError') else 'Other'
+            trace['failed_stage']=trace.get('failed_stage') or trace['stage']
+            trace['sqlstate']=gpb_sqlstate(exc)
+            trace['result']='connection_cancelled' if error=='CancelledError' else 'handler_exception'
             raise
         finally:
-            now = perf_counter()
-            trace['timings'].append(f"{trace['stage']}:{int((now-trace['stage_at'])*1000)}")
-            logger.warning(
-                'GPB CALLBACK finished id=%s kind=%s http=%s xml_code=%s result=%s '
-                'body_sent=%s elapsed_ms=%d stages_ms=%s error=%s',
-                trace['id'], kind, status, trace['code'], trace['result'],
-                sent_body, int((now-trace['started'])*1000),
-                ','.join(trace['timings']), error,
-            )
+            now=perf_counter()
+            trace['stage_times_ms'].append((trace['stage'],int((now-trace['stage_at'])*1000)))
+            trace['elapsed_ms']=int((now-trace['started'])*1000)
+            if trace['result']=='not_set':
+                status=trace.get('http_status') or 0
+                trace['result']='http_rejected' if status>=400 else 'http_redirect' if 300<=status<400 else 'response_not_generated'
+            if not trace['body_sent'] and trace['result'] not in ('handler_exception','connection_cancelled'):
+                trace['failed_stage']=trace.get('failed_stage') or trace['stage']
+                trace['result']='response_incomplete'
+            gpb_diag_call('finish',trace)
+            if GPB_CALLBACK_TRACE:
+                logger.warning('GPB CALLBACK finished id=%s kind=%s http=%s xml_code=%s result=%s '
+                    'body_sent=%s elapsed_ms=%d stages_ms=%s error=%s',
+                    trace['id'],kind,trace['http_status'],trace['code'],trace['result'],trace['body_sent'],
+                    trace['elapsed_ms'],','.join(f'{stage}:{ms}' for stage,ms in trace['stage_times_ms']),error)
 
 
-def gpb_trace_stage(request, stage):
-    trace = getattr(request.state, 'gpb_callback_trace', None)
+def gpb_trace_stage(request,stage):
+    trace=getattr(request.state,'gpb_callback_trace',None)
     if trace is not None:
-        now = perf_counter()
-        trace['timings'].append(f"{trace['stage']}:{int((now-trace['stage_at'])*1000)}")
-        trace['stage'] = stage
-        trace['stage_at'] = now
-        if stage in ('db_order_lock', 'quote_and_arrival', 'db_commit'):
-            logger.warning('GPB CPA stage id=%s stage=%s elapsed_ms=%d',
-                           trace['id'], stage, int((now-trace['started'])*1000))
+        now=perf_counter()
+        trace['stage_times_ms'].append((trace['stage'],int((now-trace['stage_at'])*1000)))
+        trace['stage']=stage;trace['stage_at']=now
+        trace['elapsed_ms']=int((now-trace['started'])*1000)
+        gpb_diag_call('progress',trace)
+        if GPB_CALLBACK_TRACE and stage in ('db_order_lock','quote_and_arrival','db_commit'):
+            logger.warning('GPB %s stage id=%s stage=%s elapsed_ms=%d',trace['kind'],trace['id'],stage,trace['elapsed_ms'])
 
 
-def gpb_cpa_reply(request, kind, ok, reason, description='OK', order=None):
-    trace = getattr(request.state, 'gpb_callback_trace', None)
+def gpb_trace_order(request,p):
+    trace=getattr(request.state,'gpb_callback_trace',None)
+    if trace is not None and p:
+        # Only a database-matched order ID, not arbitrary supplied identifiers.
+        trace['order_id']=p.get('id');trace['order_state']=p.get('state')
+        trace['bank_token_bound']=bool(p.get('bank_token'))
+        trace['reconciliation_error']=p.get('last_error')
+        gpb_diag_call('progress',trace)
+
+
+def gpb_trace_failure(request,exc):
+    trace=getattr(request.state,'gpb_callback_trace',None)
     if trace is not None:
-        trace['result'] = reason
-        trace['code'] = '1' if ok else '2'
-    gpb_trace_stage(request, 'xml_response')
-    return gpb_xml(kind, ok, description, order)
+        trace['failed_stage']=trace['stage']
+        trace['sqlstate']=gpb_sqlstate(exc)
+        trace['exception_type']='SQLAlchemyError' if isinstance(exc,SQLAlchemyError) else 'HTTPException' if isinstance(exc,HTTPException) else 'ValueError'
+        gpb_diag_call('progress',trace)
+
+
+def gpb_cpa_reply(request,kind,ok,reason,description='OK',order=None):
+    trace=getattr(request.state,'gpb_callback_trace',None)
+    if trace is not None:
+        trace['result']=reason
+        if not ok and not trace.get('failed_stage'):trace['failed_stage']=trace['stage']
+    gpb_trace_stage(request,'xml_response')
+    response=gpb_xml(kind,ok,description,order)
+    if trace is not None:
+        # Only mark XML formed AFTER serialization succeeded.
+        trace['code']='1' if ok else '2'
+    gpb_trace_stage(request,'asgi_send')
+    return response
 
 
 @app.get('/gpb/checkAvail.html',include_in_schema=False)
@@ -14137,6 +14293,7 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
     try:
         gpb_trace_stage(request, 'db_order_lock')
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id FOR UPDATE",id=oid)
+        gpb_trace_order(request,p)
         if not p:
             return reply(False,'order_not_found','Order unavailable')
         if p['state']!='AWAITING':
@@ -14153,7 +14310,7 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
         # Recheck all server-side booking conditions and price, never read amount
         # or bed identifiers from the browser or the callback.
         gpb_trace_stage(request, 'quote_and_arrival')
-        amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'])
+        amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'],request)
         if amount!=p['amount_minor'] or host!=p['host_organization_id']:
             return reply(False,'price_or_provider_changed','Price or provider changed')
         gpb_trace_stage(request, 'db_bind_token')
@@ -14162,6 +14319,7 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
         gpb_trace_stage(request, 'db_commit')
         gpb_audit(db,{**p,'bank_token':token},'CPA','SUCCESS','accepted')
         db.commit()
+        gpb_trace_order(request,{**p,'bank_token':token})
         return reply(True,'accepted',order=p)
     except (HTTPException,SQLAlchemyError,ValueError) as exc:
         # Diagnostic only: same rollback, HTTP status and XML as v12.2.3.
@@ -14182,7 +14340,27 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
                     'Для пользователя не настроен подходящий тариф':'tariff_unavailable',
                     'Нет общего подходящего тарифа или периода проживания для всех выбранных мест.':'bundle_tariff_unavailable',
                     'Совместное бронирование доступно только студентам одного пола':'gender_mismatch',
+                    'Это койко-место не предназначено для вашего пола':'gender_mismatch',
+                    'Этот пул не предназначен для вашего пола':'gender_mismatch',
+                    'На выбранные даты в пуле уже нет свободных мест':'bed_unavailable',
+                    'На выбранные даты нет свободных физических мест, подходящих вам по полу':'bed_unavailable',
+                    'Предложение не найдено':'offer_not_found',
+                    'Предложение недоступно вашей организации':'offer_not_allowed',
+                    'Койко-место недоступно вашей организации':'offer_not_allowed',
+                    'Пул недоступен вашей организации':'offer_not_allowed',
+                    'Для этого логина не найден студенческий билет. Обратитесь к администратору организации.':'student_card_missing',
+                    'У пользователя не указана категория проживания или гражданство':'user_attributes_missing',
+                    'Дата выезда должна быть позже даты заезда':'period_invalid',
+                    'Выбранная дата не соответствует правилам хостела':'period_invalid',
+                    'Срок размещения превышает допустимый срок хостела':'period_invalid',
+                    'Срок размещения превышает допустимый гостевой срок хостела':'period_invalid',
+                    'Период бронирования выходит за пределы подтверждённого гостевого доступа. Выберите даты в пределах срока действия разрешения.':'guest_period_unavailable',
+                    'Для бронирования всей комнаты необходимо выбрать все её места':'room_selection_invalid',
+                    'Количество мест превышает вместимость комнаты':'room_selection_invalid',
+                    'Участники должны иметь разные логины':'room_selection_invalid',
                 }.get(detail,reason)
+                if detail.startswith('Студенту запрещено поселение:'):reason='settlement_blocked'
+        gpb_trace_failure(request,exc)
         gpb_trace_stage(request, 'rollback')
         db.rollback()
         return reply(False,reason,'Order unavailable')
@@ -14205,6 +14383,7 @@ def gpb_can_acknowledge_registration(order):
 @app.get('/api/gpb/paymentReg.html',include_in_schema=False)
 def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
     kind='register-payment-response'
+    gpb_trace_stage(request,'validate')
     if not GPB.enabled:return gpb_cpa_reply(request,kind,False,'disabled','Unavailable')
     args=gpb_callback_fields(request)
     if not args:
@@ -14212,13 +14391,16 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
         return gpb_cpa_reply(request,kind,False,'invalid_fields_or_auth','Invalid request')
     oid,token=args
     try:
+        gpb_trace_stage(request,'db_order_lock')
         p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
+        gpb_trace_order(request,p)
         if not p:
             gpb_audit_unbound(db,'RP','unknown_transaction')
             return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
         first=p.get('rp_first_received_at') is None
         if first:
             # The first valid RP is a wake-up signal, not payment proof.
+            gpb_trace_stage(request,'rp_received_commit')
             db.execute(text("""UPDATE dorm_booking.gpb_payment_orders
               SET rp_first_received_at=clock_timestamp(),
                   next_attempt_at=CASE WHEN state='AWAITING' THEN clock_timestamp() ELSE next_attempt_at END
@@ -14226,20 +14408,25 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
             # Make receipt durable even if bank or DB reconciliation times out.
             gpb_audit(db,{**p,'rp_first_received_at':True},'RP','INFO','received')
             db.commit()
+            gpb_trace_stage(request,'rp_relock')
             p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id AND bank_token=:token FOR UPDATE",id=oid,token=token)
             if not p:return gpb_cpa_reply(request,kind,False,'unknown_transaction','Unknown transaction')
         # Reconcile on the first callback if still due, instead of sending a
         # premature error back to the bank and waiting for the worker. Repeated
         # callbacks respect the worker's backoff and row lock.
         if p['state']=='AWAITING' and p['next_attempt_at']<=scalar(db,'SELECT clock_timestamp()'):
+            gpb_trace_stage(request,'rp_reconcile')
             gpb_process_due(db,p)
             p=row(db,"SELECT * FROM dorm_booking.gpb_payment_orders WHERE id=:id FOR UPDATE",id=oid)
+        gpb_trace_order(request,p)
+        gpb_trace_stage(request,'rp_ack')
         ok=gpb_can_acknowledge_registration(p)
         if ok:
             db.execute(text("""UPDATE dorm_booking.gpb_payment_orders
               SET rp_acknowledged_at=COALESCE(rp_acknowledged_at,clock_timestamp())
               WHERE id=:id"""),{'id':oid})
         gpb_audit(db,{**p,'rp_acknowledged_at':True if ok else p.get('rp_acknowledged_at')},'RP','SUCCESS' if ok else 'INFO','registered' if ok else 'awaiting_verified_result')
+        gpb_trace_stage(request,'db_commit')
         db.commit()
         reason='registered' if ok else 'awaiting_verified_result'
         if not ok:
@@ -14251,6 +14438,8 @@ def gpb_register_payment(request:Request,db:Session=Depends(db_session)):
                 reason=reason+':'+error
         return gpb_cpa_reply(request,kind,ok,reason,'OK' if ok else 'Checking transaction')
     except (SQLAlchemyError,HTTPException,ValueError) as exc:
+        gpb_trace_failure(request,exc)
+        gpb_trace_stage(request,'rollback')
         db.rollback()
         gpb_note_fault('RP',gpb_db_code(exc))
         return gpb_cpa_reply(request,kind,False,gpb_db_code(exc),'Temporary unavailable')
@@ -14550,8 +14739,11 @@ class GPBCallbackAccessFilter(logging.Filter):
         args=record.args
         if isinstance(args,tuple) and len(args)>=3 and isinstance(args[2],str):
             path=args[2].split('?',1)[0]
-            if path in ('/gpb/checkAvail.html','/gpb/paymentReg.html','/api/gpb/checkAvail.html','/api/gpb/paymentReg.html'):
-                # Uvicorn uses this tuple to format request lines.
+            if path.lower().startswith(('/gpb/','/api/gpb/')):
+                # Remove both query and arbitrary path segments from logs.
+                canonical=next((p for p in _GPB_CALLBACK_PATHS if p.lower()==path.rstrip('/').lower()),None)
+                record.args=(*args[:2],canonical or '/gpb/[unrecognized-path]',*args[3:])
+            elif path=='/api/platform/gpb/diagnostics':
                 record.args=(*args[:2],path,*args[3:])
         return True
 
@@ -14564,6 +14756,7 @@ def start_gpb_payment_worker():
     import threading
     global _gpb_worker_stop
     logging.getLogger('uvicorn.access').addFilter(GPBCallbackAccessFilter())
+    gpb_callback_diagnostics.start(gpb_write_callback_events)
     if not GPB.enabled:return
     _gpb_worker_stop=threading.Event()
     stop=_gpb_worker_stop
@@ -14594,6 +14787,7 @@ def start_gpb_payment_worker():
 
 @app.on_event('shutdown')
 def stop_gpb_payment_worker():
+    gpb_callback_diagnostics.stop()
     if _gpb_worker_stop is not None:_gpb_worker_stop.set()
 
 
