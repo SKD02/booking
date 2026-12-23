@@ -490,6 +490,10 @@ def wrap_db_error(exc):
         if constraint_name == 'uq_organizations_inn_normalized':
             return HTTPException(409, 'Организация с таким ИНН уже зарегистрирована. Проверьте реестр организаций.')
         sqlstate = getattr(getattr(exc, 'orig', None), 'pgcode', None) or getattr(getattr(exc, 'orig', None), 'sqlstate', None)
+        if constraint_name == 'gpb_checkout_bed_conflict':
+            return HTTPException(409, 'Койко-место временно забронировано: ожидается завершение оплаты.')
+        if constraint_name == 'gpb_checkout_quota_conflict':
+            return HTTPException(409, 'На выбранные даты в пуле нет свободных мест или часть мест ожидает завершения оплаты.')
         if constraint_name in ('ex_period_no_overlap', 'ex_quota_slot_no_overlap') or (
             sqlstate == '23P01' and ('ex_period_no_overlap' in message or 'ex_quota_slot_no_overlap' in message)
         ):
@@ -1701,6 +1705,8 @@ CATALOG_EXACT = """
       AND CAST(:start AS date) BETWEEN (now() AT TIME ZONE 'Europe/Moscow')::date+br.start_min_days AND (now() AT TIME ZONE 'Europe/Moscow')::date+br.start_max_days
       AND (:occupant <> 'PAID' OR CAST(:finish AS date) <= (CAST(:start AS date)+make_interval(months=>br.paid_max_months))::date)
       AND (:occupant <> 'GUEST' OR CAST(:finish AS date)-CAST(:start AS date)<=br.guest_max_days)))
+ AND NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+   AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
  AND t.amount BETWEEN :min_price AND :max_price
  AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
    AND (bp.status='ACTIVE' OR EXISTS (
@@ -1852,25 +1858,9 @@ CATALOG_QUOTA = """
  q.room_capacity AS capacity,q.name AS pool_name,q.gender_policy,
  t.amount AS monthly_amount,t.billing_unit,t.id AS tariff_id,'QUOTA' AS mode,q.quantity,
  LEAST(
- (SELECT count(*) FROM dorm_booking.quota_slots sl
-  WHERE sl.pool_id=q.id AND sl.status='ACTIVE'
-  AND NOT EXISTS(SELECT 1 FROM dorm_booking.quota_slot_periods qp
-    WHERE qp.slot_id=sl.id AND qp.status='ACTIVE'
-    AND daterange(qp.check_in_date,qp.check_out_date,'[)')
-    && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))),
+ (SELECT count(*) FROM dorm_booking.gpb_free_quota_slots(q.id,CAST(:start AS date),CAST(:finish AS date))),
  CASE WHEN q.inventory_mode = 'PHYSICAL' THEN
-  (SELECT count(*) FROM dorm_booking.quota_pool_beds member
-   JOIN dorm_booking.beds linked ON linked.id=member.bed_id
-   JOIN dorm_booking.rooms linked_room ON linked_room.id=linked.room_id AND linked_room.status='ACTIVE'
-   JOIN dorm_booking.floors linked_floor ON linked_floor.id=linked_room.floor_id AND linked_floor.status='ACTIVE'
-   LEFT JOIN dorm_booking.blocks linked_block ON linked_block.id=linked_room.block_id
-   WHERE member.pool_id=q.id AND linked.status IN ('DRAFT','INACTIVE')
-     AND (linked_block.id IS NULL OR linked_block.status='ACTIVE')
-     AND (CAST(:gender AS varchar) IS NULL OR dorm_booking.bed_allowed_for_gender(linked.id,:gender))
-     AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods blocked
-       WHERE blocked.bed_id=linked.id AND blocked.status='ACTIVE'
-         AND daterange(blocked.check_in_date,blocked.check_out_date,'[)')
-           && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')))
+  (SELECT count(*) FROM dorm_booking.gpb_free_quota_beds(q.id,CAST(:start AS date),CAST(:finish AS date),CAST(:gender AS varchar)))
  ELSE q.quantity END)::integer AS free_quantity
  FROM dorm_booking.quota_pools q
  JOIN dorm_booking.buildings bu ON bu.id=q.building_id AND bu.status='ACTIVE'
@@ -3079,6 +3069,8 @@ def floor_availability(building_id: int, request: Request, db: Session = Depends
             SELECT 1 FROM dorm_booking.booking_fee_policies fp WHERE fp.organization_id=b.organization_id
               AND ((fp.occupant_category=:category AND fp.citizenship_category=:citizenship)
                OR (fp.occupant_category='ANY' AND fp.citizenship_category='ANY'))))
+          AND NOT EXISTS (SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+            AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
           AND NOT EXISTS (SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
             AND (bp.status='ACTIVE' OR EXISTS (SELECT 1 FROM dorm_booking.bookings bk
                  WHERE bk.bed_period_id=bp.id AND bk.status IN ('PENDING_ADMIN','CONFIRMED')))
@@ -3191,6 +3183,8 @@ def floor_plan(floor_id: int, request: Request, db: Session = Depends(db_session
               WHERE fp.organization_id=bed.organization_id AND
               ((fp.occupant_category=:category AND fp.citizenship_category=:citizenship)
                OR (fp.occupant_category='ANY' AND fp.citizenship_category='ANY'))))
+          AND NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=bed.id
+            AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
           AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp
             WHERE bp.bed_id=bed.id
               AND (bp.status='ACTIVE' OR EXISTS (
@@ -3242,14 +3236,20 @@ def room_plan(room_id: int, request: Request, db: Session = Depends(db_session),
                   'original_filename',m.original_filename) ORDER BY m.is_primary DESC,m.sort_order,m.id)
             FROM dorm_booking.media_files m WHERE m.organization_id=b.organization_id
               AND m.bed_id=b.id), '[]'::json) AS photos,
-         EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
+         EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+             AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')) AS checkout_reserved,
+         (EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+             AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
+          OR EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
              AND (bp.status='ACTIVE' OR EXISTS (
                SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bed_period_id=bp.id
                  AND bk.status IN ('PENDING_ADMIN','CONFIRMED')))
              AND daterange(bp.check_in_date,bp.check_out_date,'[)')
-               && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')) AS occupied,
+               && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))) AS occupied,
          dorm_booking.effective_bed_gender_policy(b.id) AS effective_gender_policy,
          (b.status='ACTIVE' AND CAST(:profile_ok AS boolean)
+           AND NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+             AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
            AND EXISTS(SELECT 1 FROM dorm_booking.rooms ar
              JOIN dorm_booking.floors af ON af.id=ar.floor_id AND af.status='ACTIVE'
              JOIN dorm_booking.buildings bu ON bu.id=ar.building_id AND bu.status='ACTIVE'
@@ -3523,6 +3523,11 @@ def _create_booking(body, background_tasks, db, u, *, commit=True, expected_mino
     auto_confirm = bool(u.get('role') == 'STUDENT' and
                         student_dormitory_assignment_required(db, int(u['organization_id'])))
     try:
+        if pool_id:
+            preferred=scalar(db,"""SELECT checkout_quota FROM dorm_booking.gpb_payment_orders
+                WHERE id=NULLIF(current_setting('dorm_booking.gpb_checkout_order',true),'')
+                  AND state='AWAITING' AND bank_token IS NOT NULL AND booking_id IS NULL AND bundle_id IS NULL""")
+            gpb_lock_checkout_quota(db,pool_id,body.check_in,finish,u.get('gender'),preferred)
         bid=scalar(db,f"SELECT dorm_booking.{func}(:offer,:user,:start,:finish,:selection,:guest)",
                    offer=body.offer_id,user=booking_user_id,start=body.check_in,finish=finish,
                    selection=selection,guest=guest_id)
@@ -3660,7 +3665,7 @@ def bundle_bed_context(db, person, bed_id, room, check_in):
         host_org_id=partner_host_id(db,person,building))
 
 
-def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
+def bundle_reserve(db, body, u, *, preview, validate_arrival=False, checkout_beds=None):
     entries=bundle_plan(body,u)
     consented={}
     if body.kind=='GROUP':
@@ -3700,6 +3705,7 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
     else:
         rows(db,"SELECT id FROM dorm_booking.beds WHERE id=ANY(:ids) AND room_id=:room ORDER BY id FOR UPDATE",ids=[x[2] for x in entries],room=room['room_id'])
     checks=[]
+    checkout_lines=[]
     booking_fee_lines=[]
     total_amount=0
     root=db.begin_nested()
@@ -3752,6 +3758,7 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
                         db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp WHERE id=:id'),{'stamp':planned_arrival,'id':bid})
                     amount=scalar(db,'SELECT booking_amount FROM dorm_booking.bookings WHERE id=:id',id=bid)
                     total_amount+=amount or 0
+                    checkout_lines.append({'bed_id':int(bed),'check_in':body.check_in.isoformat(),'check_out':finish.isoformat()})
                     if body.kind=='GROUP':
                         booking_fee_lines.append({'login':login,'bed_id':bed,'amount':amount or 0})
                     checks.append({'index':idx,'bed_id':bed,'available':True,**({'booking_amount':amount,'check_out':finish} if body.kind=='HOSTEL_MULTI' or idx==0 else {})})
@@ -3805,6 +3812,8 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False):
                 result['booking_offset_lines']=[{'login':line['login'],'bed_id':line['bed_id'],
                     'amount':offset_by_bed[line['bed_id']]} for line in booking_fee_lines
                     if offset_by_bed.get(line['bed_id']) is not None]
+        if ready and checkout_beds is not None:
+            checkout_beds.extend(checkout_lines)
         if preview or not ready:
             root.rollback()
             return result
@@ -5049,6 +5058,8 @@ BED_OCCUPANCY_STATUS_SQL = f"""CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELS
     WHEN 3 THEN 'APPLICATION'
     WHEN 4 THEN 'RESERVED'
     ELSE CASE
+        WHEN EXISTS (SELECT 1 FROM dorm_booking.gpb_active_bed_holds h
+            WHERE h.bed_id=b.id AND h.check_out>{BED_OCCUPANCY_TODAY_SQL}) THEN 'RESERVED'
         WHEN EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds pb
             WHERE pb.bed_id=b.id AND pb.organization_id=b.organization_id) THEN 'POOL'
         ELSE 'FREE' END
@@ -5080,6 +5091,10 @@ INVENTORY_PHYSICAL_SQL = f"""WITH scoped_beds AS MATERIALIZED (
     WHERE bp.status='ACTIVE' 
       AND bp.check_out_date>{BED_OCCUPANCY_TODAY_SQL}
     GROUP BY bp.bed_id
+), checkout_state AS MATERIALIZED (
+    SELECT DISTINCT h.bed_id FROM dorm_booking.gpb_active_bed_holds h
+    JOIN scoped_beds scoped ON scoped.bed_id=h.bed_id
+    WHERE h.check_out>{BED_OCCUPANCY_TODAY_SQL}
 ), tariff_state AS (
     SELECT link.bed_id,
       jsonb_agg(jsonb_build_object('id',lt.id,'tariff_number',lt.tariff_number,
@@ -5109,11 +5124,12 @@ SELECT b.id,b.bed_number,b.status,b.gender_policy AS bed_gender_policy,b.gender_
     CASE WHEN b.status='ARCHIVED' THEN 'ARCHIVED' ELSE CASE COALESCE(ps.priority,5)
       WHEN 1 THEN 'OCCUPIED' WHEN 2 THEN 'UNAVAILABLE'
       WHEN 3 THEN 'APPLICATION' WHEN 4 THEN 'RESERVED'
-      ELSE CASE WHEN pb.bed_id IS NOT NULL THEN 'POOL'
+      ELSE CASE WHEN checkout.bed_id IS NOT NULL THEN 'RESERVED'
+        WHEN pb.bed_id IS NOT NULL THEN 'POOL'
         ELSE 'FREE' END
     END END AS occupancy_status,
     COALESCE(ps.occupied,FALSE) AS occupied,
-    COALESCE(ps.future_occupied,FALSE) AS future_occupied
+    (COALESCE(ps.future_occupied,FALSE) OR checkout.bed_id IS NOT NULL) AS future_occupied
 FROM scoped_beds scoped JOIN dorm_booking.beds b ON b.id=scoped.bed_id JOIN dorm_booking.rooms r ON r.id=b.room_id
 JOIN dorm_booking.buildings bu ON bu.id=r.building_id
 JOIN dorm_booking.floors f ON f.id=r.floor_id
@@ -5121,6 +5137,7 @@ LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
 LEFT JOIN dorm_booking.comfort_categories c ON c.id=r.comfort_category_id
 LEFT JOIN dorm_booking.tariffs t ON t.id=b.tariff_id AND t.organization_id=b.organization_id
 LEFT JOIN period_state ps ON ps.bed_id=b.id
+LEFT JOIN checkout_state checkout ON checkout.bed_id=b.id
 LEFT JOIN tariff_state ts ON ts.bed_id=b.id
 LEFT JOIN dorm_booking.quota_pool_beds pb ON pb.bed_id=b.id AND pb.organization_id=b.organization_id
 LEFT JOIN dorm_booking.university_bed_transfers transfer ON transfer.bed_id=b.id
@@ -5277,12 +5294,15 @@ def inventory(db:Session=Depends(db_session),u:dict=Depends(current_user)):
           WHERE s.pool_id=p.id AND s.status='ACTIVE' AND sp.status='ACTIVE'
             AND sp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
             AND bk.status IN ('PENDING_ADMIN','CONFIRMED'))::INTEGER AS booked,
-       (SELECT count(DISTINCT s.id) FROM dorm_booking.quota_slots s
-          JOIN dorm_booking.quota_slot_periods sp ON sp.slot_id=s.id
-          JOIN dorm_booking.bookings bk ON bk.quota_slot_period_id=sp.id
-          WHERE s.pool_id=p.id AND s.status='ACTIVE' AND sp.status='ACTIVE'
-            AND sp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
-            AND bk.status IN ('PENDING_ADMIN','CONFIRMED'))::INTEGER AS booked_slots
+       (SELECT count(*) FROM dorm_booking.quota_slots s WHERE s.pool_id=p.id AND s.status='ACTIVE'
+          AND (EXISTS (SELECT 1 FROM dorm_booking.quota_slot_periods sp
+            JOIN dorm_booking.bookings bk ON bk.quota_slot_period_id=sp.id WHERE sp.slot_id=s.id AND sp.status='ACTIVE'
+              AND sp.check_out_date>(now() AT TIME ZONE 'Europe/Moscow')::date
+              AND bk.status IN ('PENDING_ADMIN','CONFIRMED'))
+           OR EXISTS (SELECT 1 FROM dorm_booking.gpb_active_quota_holds h WHERE h.slot_id=s.id
+              AND h.check_out>(now() AT TIME ZONE 'Europe/Moscow')::date)))::INTEGER AS booked_slots,
+       (SELECT count(DISTINCT h.slot_id) FROM dorm_booking.gpb_active_quota_holds h
+          WHERE h.pool_id=p.id AND h.check_out>(now() AT TIME ZONE 'Europe/Moscow')::date)::INTEGER AS checkout_reserved_slots
        FROM dorm_booking.quota_pools p JOIN dorm_booking.buildings bu ON bu.id=p.building_id
        JOIN dorm_booking.comfort_categories c ON c.id=p.comfort_category_id
        WHERE p.organization_id=:o AND p.deleted_at IS NULL ORDER BY p.id DESC""",o=oid)
@@ -8480,7 +8500,9 @@ def admin_assign(bid:int,body:AssignIn,background_tasks:BackgroundTasks,db:Sessi
             dorm_booking.bed_allowed_for_gender(b.id,:gender) AS gender_compatible,
             EXISTS (SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id
                AND bp.status='ACTIVE' AND daterange(bp.check_in_date,bp.check_out_date,'[)')
-                && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')) AS occupied
+                && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
+            OR EXISTS (SELECT 1 FROM dorm_booking.gpb_active_inventory_bed_holds h WHERE h.bed_id=b.id
+                AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')) AS occupied
         FROM dorm_booking.beds b JOIN dorm_booking.rooms r ON r.id=b.room_id
         JOIN dorm_booking.floors f ON f.id=r.floor_id
         JOIN dorm_booking.buildings bu ON bu.id=r.building_id
@@ -8550,6 +8572,8 @@ def assignable_beds(booking_id:int,db:Session=Depends(db_session),u:dict=Depends
                     WHERE pool_id=:pool AND bed_id=b.id)
         AND NOT EXISTS (SELECT 1 FROM dorm_booking.quota_pool_beds WHERE bed_id=b.id AND pool_id<>:pool)
         AND r.building_id=:building AND r.comfort_category_id=:cat AND r.capacity=:cap
+        AND NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_active_inventory_bed_holds h WHERE h.bed_id=b.id
+           AND daterange(h.check_in,h.check_out,'[)') && daterange(:start,:finish,'[)'))
         AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp WHERE bp.bed_id=b.id AND bp.status='ACTIVE'
            AND daterange(bp.check_in_date,bp.check_out_date,'[)') && daterange(:start,:finish,'[)'))
        ORDER BY f.floor_number,r.room_number,b.bed_number""",
@@ -13699,6 +13723,8 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
            WHERE b.id=:bed AND b.status='ACTIVE'
              AND (bl.id IS NULL OR bl.status='ACTIVE')
              AND org.status='ACTIVE' AND org.platform_blocked_at IS NULL
+             AND NOT EXISTS(SELECT 1 FROM dorm_booking.gpb_active_bed_holds h WHERE h.bed_id=b.id
+                 AND daterange(h.check_in,h.check_out,'[)') && daterange(CAST(:start AS date),CAST(:finish AS date),'[)'))
              AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp
                  WHERE bp.bed_id=b.id
                  AND (bp.status='ACTIVE' OR EXISTS(SELECT 1 FROM dorm_booking.bookings bk
@@ -13716,28 +13742,12 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
         if not allowed:
             fail('Этот пул не предназначен для вашего пола', 409)
         free_slot = scalar(db, """SELECT EXISTS(
-             SELECT 1 FROM dorm_booking.quota_slots sl
-             WHERE sl.pool_id=:pool AND sl.status='ACTIVE'
-               AND NOT EXISTS(SELECT 1 FROM dorm_booking.quota_slot_periods qp
-                 WHERE qp.slot_id=sl.id AND qp.status='ACTIVE'
-                 AND daterange(qp.check_in_date,qp.check_out_date,'[)')
-                     && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')))
+             SELECT 1 FROM dorm_booking.gpb_free_quota_slots(:pool,CAST(:start AS date),CAST(:finish AS date)))
              """, pool=body.offer_id,start=body.check_in,finish=finish)
         if not free_slot:
             fail('На выбранные даты в пуле уже нет свободных мест', 409)
         physical_available = scalar(db, """SELECT q.inventory_mode <> 'PHYSICAL' OR EXISTS (
-              SELECT 1 FROM dorm_booking.quota_pool_beds member
-              JOIN dorm_booking.beds b ON b.id=member.bed_id
-              JOIN dorm_booking.rooms r ON r.id=b.room_id AND r.status='ACTIVE'
-              JOIN dorm_booking.floors f ON f.id=r.floor_id AND f.status='ACTIVE'
-              LEFT JOIN dorm_booking.blocks bl ON bl.id=r.block_id
-              WHERE member.pool_id=q.id AND b.status IN ('DRAFT','INACTIVE')
-                AND (bl.id IS NULL OR bl.status='ACTIVE')
-                AND dorm_booking.bed_allowed_for_gender(b.id,:gender)
-                AND NOT EXISTS(SELECT 1 FROM dorm_booking.bed_periods bp
-                    WHERE bp.bed_id=b.id AND bp.status='ACTIVE'
-                      AND daterange(bp.check_in_date,bp.check_out_date,'[)')
-                        && daterange(CAST(:start AS date),CAST(:finish AS date),'[)')))
+             SELECT 1 FROM dorm_booking.gpb_free_quota_beds(q.id,CAST(:start AS date),CAST(:finish AS date),CAST(:gender AS varchar)))
              FROM dorm_booking.quota_pools q WHERE q.id=:pool""",
              pool=body.offer_id,gender=u.get('gender'),start=body.check_in,finish=finish)
         if not physical_available:
@@ -13766,7 +13776,7 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
             'stay_amount':float(stay),'booking_amount':float(fee['result_amount']),
             **booking_offset_quote(db,u,fee['result_amount']),
             'mode':fee['mode'],'coefficient':float(fee['coefficient']) if fee['coefficient'] is not None else None,
-            'cancellation_hours':booking_cancel_hours(db,offer['organization_id'])}
+            'cancellation_hours':booking_cancel_hours(db,offer['organization_id']), 'check_out':finish}
 
 
 # Gazprombank test-mode acquiring. The order is independent of the reservation:
@@ -13803,7 +13813,19 @@ def gpb_user(db, order):
       id=order['owner_user_id'],org=order['organization_id'])
 
 
-def gpb_quote_order(db,u,body,request=None):
+def gpb_lock_checkout_quota(db,pool,start,finish,gender,preferred=None):
+    try:
+        return scalar(db,"""SELECT dorm_booking.gpb_select_checkout_quota(
+            :pool,CAST(:start AS date),CAST(:finish AS date),CAST(:gender AS varchar),CAST(:preferred AS jsonb))""",
+            pool=pool,start=start,finish=finish,gender=gender,
+            preferred=json.dumps(preferred) if preferred is not None else None)
+    except SQLAlchemyError as exc:
+        if gpb_sqlstate(exc)=='23P01':
+            fail('На выбранные даты в пуле уже нет свободных мест',409)
+        raise
+
+
+def gpb_quote_order(db,u,body,request=None,checkout_beds=None,checkout_quota=None):
     if request is not None:gpb_trace_stage(request,'quote_permission')
     require_student_booking_permission(db,u,lock=True)
     if body.mode not in ('EXACT_BED','QUOTA'): fail('Неверный способ бронирования',422)
@@ -13826,6 +13848,15 @@ def gpb_quote_order(db,u,body,request=None):
         validate_guest_booking_period(db,u,body.check_in,finish,body.guest_access_id)
     if request is not None:gpb_trace_stage(request,'quote_arrival_slot')
     reserve_arrival_slot(db,arrival_organization(db,building_id),body.check_in,body.arrival_time)
+    if checkout_beds is not None and body.mode=='EXACT_BED':
+        checkout_beds.append({'bed_id':int(body.offer_id),'check_in':body.check_in.isoformat(),
+                              'check_out':q['check_out'].isoformat()})
+    if checkout_quota is not None and body.mode=='QUOTA':
+        if request is not None:gpb_trace_stage(request,'quote_quota_lock')
+        reserved=gpb_lock_checkout_quota(db,int(body.offer_id),body.check_in,q['check_out'],
+                                         u.get('gender'),dict(checkout_quota) or None)
+        checkout_quota.clear()
+        checkout_quota.update(reserved)
     return minor_units(q['booking_amount']),q['booking_organization_id']
 
 
@@ -13835,13 +13866,16 @@ def gpb_draft_model(kind,draft):
     raise ValueError('Unknown payment draft')
 
 
-def gpb_quote_draft(db,u,kind,draft,request=None):
+def gpb_quote_draft(db,u,kind,draft,request=None,checkout_beds=None,checkout_quota=None):
     body=gpb_draft_model(kind,draft)
-    if kind=='SINGLE':return gpb_quote_order(db,u,body) if request is None else gpb_quote_order(db,u,body,request)
+    if kind=='SINGLE':
+        if checkout_quota is not None:return gpb_quote_order(db,u,body,request,checkout_beds,checkout_quota)
+        if checkout_beds is not None:return gpb_quote_order(db,u,body,request,checkout_beds)
+        return gpb_quote_order(db,u,body) if request is None else gpb_quote_order(db,u,body,request)
     roles(u,'STUDENT')
     # Preview uses the same login → arrival → bed lock ordering as actual creation.
     if request is not None:gpb_trace_stage(request,'quote_bundle')
-    q=bundle_reserve(db,body,u,preview=True,validate_arrival=True)
+    q=bundle_reserve(db,body,u,preview=True,validate_arrival=True,checkout_beds=checkout_beds)
     if not q['ready']:fail('Места или участники общей заявки больше недоступны. Проверьте выбор.',409)
     return minor_units(q['booking_amount']),q['booking_organization_id']
 
@@ -13954,7 +13988,27 @@ def gpb_start_order(body,kind,background_tasks,db,u):
                     fail('У вас есть незавершённая операция оплаты. Дождитесь результата или обратитесь в администрацию. Проверьте её в разделе «Мои бронирования».',409)
         # ALL local eligibility/arrival/price checks precede any bank call or
         # payment order insert, including retries of unbound orders.
-        amount,host=gpb_quote_draft(db,u,kind,draft)
+        if reuse or supersede:
+            # Exempt the locked old order only; an invalid replacement rolls back.
+            db.execute(text("SELECT set_config('dorm_booking.gpb_checkout_order',:id,true)"),
+                       {'id':(reuse or supersede)['id']})
+        checkout_beds=[]
+        checkout_quota=None
+        if kind=='SINGLE' and draft.get('mode')=='QUOTA':
+            checkout_quota={}
+            amount,host=gpb_quote_draft(db,u,kind,draft,None,checkout_beds,checkout_quota)
+            if not checkout_quota:
+                fail('Не удалось зарезервировать место в пуле.',409)
+        else:
+            amount,host=gpb_quote_draft(db,u,kind,draft,None,checkout_beds)
+        if checkout_beds:
+            try:
+                db.execute(text("SELECT dorm_booking.gpb_lock_checkout_beds(CAST(:beds AS jsonb))"),
+                           {'beds':json.dumps(checkout_beds)})
+            except SQLAlchemyError as exc:
+                if gpb_sqlstate(exc)=='23P01':
+                    fail('Койко-место уже забронировано или ожидает оплаты другим пользователем. Выберите другое место.',409)
+                raise
         if amount!=body.expected_amount_minor:fail('Стоимость изменилась. Обновите страницу оформления и проверьте сумму.',409)
         seconds=cancellation_seconds(booking_cancel_hours(db,host))
         if body.expected_cancellation_hours is not None and cancellation_seconds(body.expected_cancellation_hours)!=seconds:
@@ -13972,6 +14026,12 @@ def gpb_start_order(body,kind,background_tasks,db,u):
                     updated_at=clock_timestamp() WHERE id=:id AND bank_token IS NULL"""),{'id':reuse['id']})
                 reuse={**reuse,'state':'FAILED'}
                 result=gpb_visible(reuse);db.commit();return result
+            if checkout_beds:
+                db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET checkout_beds=CAST(:beds AS jsonb) WHERE id=:id"),
+                           {'beds':json.dumps(checkout_beds),'id':reuse['id']})
+            if checkout_quota is not None:
+                db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET checkout_quota=CAST(:quota AS jsonb) WHERE id=:id"),
+                           {'quota':json.dumps(checkout_quota),'id':reuse['id']})
             result={**gpb_visible(reuse),'payment_url':GPB.hosted_url(reuse['id'])}
             db.commit();return result
         if amount==0:
@@ -13979,10 +14039,11 @@ def gpb_start_order(body,kind,background_tasks,db,u):
             return {'status':'FREE',**target}
         order_id=secrets.token_hex(16)
         p=row(db,"""INSERT INTO dorm_booking.gpb_payment_orders
-          (id,owner_user_id,organization_id,host_organization_id,identity_key,request_id,draft_kind,draft,amount_minor,cancellation_seconds,next_attempt_at)
-          VALUES(:id,:uid,:org,:host,:identity,:req,:kind,CAST(:draft AS jsonb),:amount,:seconds,clock_timestamp()+interval '15 minutes')
+          (id,owner_user_id,organization_id,host_organization_id,identity_key,request_id,draft_kind,draft,amount_minor,cancellation_seconds,next_attempt_at,checkout_beds,checkout_quota)
+          VALUES(:id,:uid,:org,:host,:identity,:req,:kind,CAST(:draft AS jsonb),:amount,:seconds,clock_timestamp()+interval '15 minutes',CAST(:beds AS jsonb),CAST(:quota AS jsonb))
           RETURNING *""",id=order_id,uid=u['id'],org=u['organization_id'],host=host,identity=identity,
-          req=body.request_id,kind=kind,draft=json.dumps(draft,ensure_ascii=False),amount=amount,seconds=seconds)
+          req=body.request_id,kind=kind,draft=json.dumps(draft,ensure_ascii=False),amount=amount,seconds=seconds,beds=json.dumps(checkout_beds),
+          quota=json.dumps(checkout_quota) if checkout_quota is not None else None)
         result={**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
         gpb_audit(db,p,'START','INFO','ORDER_CREATED')
         db.commit();return result
@@ -14310,7 +14371,31 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
         # Recheck all server-side booking conditions and price, never read amount
         # or bed identifiers from the browser or the callback.
         gpb_trace_stage(request, 'quote_and_arrival')
-        amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'],request)
+        if p.get('checkout_beds'):
+            db.execute(text("SELECT set_config('dorm_booking.gpb_checkout_order',:id,true)"),{'id':p['id']})
+            validated_beds=[]
+            amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'],request,validated_beds)
+            if sorted(validated_beds,key=lambda x:x['bed_id'])!=sorted(p['checkout_beds'],key=lambda x:x['bed_id']):
+                return reply(False,'booking_period_changed','Order unavailable')
+            # Serialize CPA binding with a new start at the expiry boundary.
+            # A different order may have acquired these beds after the unbound
+            # checkout deadline while this CPA was waiting. Never accept both.
+            db.execute(text("SELECT dorm_booking.gpb_lock_checkout_beds(CAST(:beds AS jsonb))"),
+                       {'beds':json.dumps(validated_beds)})
+            if p['expires_at']<=scalar(db,'SELECT clock_timestamp()'):
+                return reply(False,'order_expired','Order unavailable')
+        elif p.get('checkout_quota'):
+            db.execute(text("SELECT set_config('dorm_booking.gpb_checkout_order',:id,true)"),{'id':p['id']})
+            validated_quota=dict(p['checkout_quota'])
+            amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'],request,None,validated_quota)
+            if validated_quota!=p['checkout_quota']:
+                return reply(False,'booking_period_changed','Order unavailable')
+            if p['expires_at']<=scalar(db,'SELECT clock_timestamp()'):
+                return reply(False,'order_expired','Order unavailable')
+        elif p['draft_kind']=='SINGLE' and p['draft'].get('mode')=='QUOTA':
+            return reply(False,'quota_reservation_missing','Order unavailable')
+        else:
+            amount,host=gpb_quote_draft(db,user,p['draft_kind'],p['draft'],request)
         if amount!=p['amount_minor'] or host!=p['host_organization_id']:
             return reply(False,'price_or_provider_changed','Price or provider changed')
         gpb_trace_stage(request, 'db_bind_token')
@@ -14690,7 +14775,26 @@ def gpb_reconcile_order(db,p):
             gpb_update(db,p,'RELEASE_PENDING','OWNER_UNAVAILABLE',authorized_at=at);return
         try:
             with db.begin_nested():
+                if p.get('checkout_beds') or p.get('checkout_quota'):
+                    db.execute(text("SELECT set_config('dorm_booking.gpb_checkout_order',:id,true)"),{'id':p['id']})
                 target=gpb_create_target(db,user,p['draft_kind'],p['draft'],p['amount_minor'],p['host_organization_id'],commit=False)
+                if p.get('checkout_beds'):
+                    actual=rows(db,"""SELECT bp.bed_id,bp.check_in_date::text AS check_in,bp.check_out_date::text AS check_out
+                        FROM dorm_booking.bookings bk JOIN dorm_booking.bed_periods bp ON bp.id=bk.bed_period_id
+                        WHERE bk.id=:bid OR bk.bundle_id=:bundle ORDER BY bp.bed_id""",
+                        bid=target.get('booking_id'),bundle=target.get('bundle_id'))
+                    if actual!=sorted(p['checkout_beds'],key=lambda x:x['bed_id']):
+                        fail('Период или места изменились. Требуется новая оплата.',409)
+                if p.get('checkout_quota'):
+                    actual_quota=row(db,"""SELECT s.pool_id,s.id AS slot_id,qp.check_in_date::text AS check_in,
+                        qp.check_out_date::text AS check_out
+                        FROM dorm_booking.bookings bk
+                        JOIN dorm_booking.quota_slot_periods qp ON qp.id=bk.quota_slot_period_id
+                        JOIN dorm_booking.quota_slots s ON s.id=qp.slot_id WHERE bk.id=:bid""",
+                        bid=target.get('booking_id'))
+                    expected_quota={k:p['checkout_quota'][k] for k in ('pool_id','slot_id','check_in','check_out')}
+                    if actual_quota!=expected_quota:
+                        fail('Период или место в пуле изменились. Требуется новая оплата.',409)
                 gpb_update(db,p,'HELD',authorized_at=at,capture_due_at=at+timedelta(seconds=p['cancellation_seconds']),**target)
         except HTTPException as exc:
             sqlstate=gpb_sqlstate(exc)

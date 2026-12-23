@@ -16,7 +16,7 @@ ORDER = re.compile(r"^[a-f0-9]{32}$")
 TRACE = re.compile(r"^[a-f0-9]{12}$")
 STAGES = frozenset(("ingress", "validate", "db_order_lock", "db_user",
                     "quote_and_arrival", "quote_permission", "quote_active_booking", "quote_rate", "quote_offer",
-                    "quote_guest_period", "quote_arrival_slot", "quote_bundle", "db_bind_token", "db_commit",
+                    "quote_guest_period", "quote_arrival_slot", "quote_quota_lock", "quote_bundle", "db_bind_token", "db_commit",
                     "rp_received_commit", "rp_relock", "rp_reconcile",
                     "rp_ack", "rollback", "xml_response", "asgi_send"))
 FIELDS = ("order_id", "merchant_id", "transaction_id")
@@ -24,7 +24,7 @@ STATES = frozenset(("AWAITING", "HELD", "CAPTURE_PENDING", "CAPTURED",
                     "RELEASE_PENDING", "RELEASED", "FAILED", "REVIEW"))
 RESULTS = frozenset(("accepted", "already_bound", "disabled", "invalid_fields_or_auth",
     "order_not_found", "order_not_awaiting", "order_expired", "token_mismatch",
-    "user_unavailable", "price_or_provider_changed", "value_error", "active_booking",
+    "user_unavailable", "price_or_provider_changed", "booking_period_changed", "quota_reservation_missing", "value_error", "active_booking",
     "arrival_passed", "arrival_taken", "bundle_unavailable", "bundle_consent_missing",
     "bed_unavailable", "tariff_unavailable", "bundle_tariff_unavailable", "gender_mismatch",
     "offer_not_found", "offer_not_allowed", "student_card_missing", "user_attributes_missing",
