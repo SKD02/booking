@@ -1990,7 +1990,7 @@ def catalog(f: SearchFilters, request: Request, db: Session = Depends(db_session
         shared = JointCatalogContext(db, broad=f.include_facets)
         result = _catalog(f, request, db, visitor, joint=shared)
         if f.include_facets:
-            result['facets'] = _catalog_facets(f, request, db, visitor, joint=shared)
+            result['facets'] = _catalog_facets(f, request, db, visitor, joint=shared,initial_result=result)
         if f.include_facets or f.summary_only:
             compact_catalog_result(result)
         result['physical_query_count'] = sum(key[0]=='physical' for key in shared.cache)
@@ -2377,7 +2377,7 @@ def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_medi
     buildings=merge_catalog_arrival_days(daily,f.sort)
     if not skip_media:
         catalog_attach_media(db,buildings,[o for b in buildings for o in b['offers']],
-                             include_categories=not ((f.roommate_invitation_id or f.joint_invitation_ids) and f.include_facets))
+                             include_categories=not f.summary_only and not ((f.roommate_invitation_id or f.joint_invitation_ids) and f.include_facets))
     first=daily[0][1]
     eligible=any(x.get('placement_restriction',{}).get('eligible') for _,x in daily)
     placement=dict(first.get('placement_restriction',{}),eligible=eligible)
@@ -2464,7 +2464,7 @@ def _catalog_on_date(f, request, db, visitor, *, raw_offers=False, joint=None, s
     is_student = bool(visitor and visitor.get('role') == 'STUDENT')
     if is_student:
         home_rules = once(('home_rules',visitor['organization_id']),lambda: row(db, """SELECT start_min_days,start_max_days,paid_max_months,
-            budget_requires_study_end,require_student_dormitory_assignment
+            budget_requires_study_end,require_student_dormitory_assignment,arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes
             FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=visitor['organization_id'])) or {}
         today = once(('today',),lambda: clock_date(db))
         earliest_start, latest_start = booking_start_window(today, home_rules)
@@ -2492,12 +2492,12 @@ def _catalog_on_date(f, request, db, visitor, *, raw_offers=False, joint=None, s
             return regular_offers(parameters)
         if restriction:
             home_candidates = []
-        elif f.check_in is not None and not earliest_start <= f.check_in <= latest_start:
+        elif f.check_in is not None and (not earliest_start <= f.check_in <= latest_start or (getattr(f,'arrival_window',False) and f.available_only and home_rules.get('arrival_schedule_enabled') and not arrival_times_for_day(home_rules,f.check_in)[0])):
             home_candidates = []
         elif f.check_in is None:
             home_candidates = once(('candidates_default',visitor['id'],default_start),lambda: student_login_catalog_candidates(db,visitor,default_start))
         else:
-            home_candidates = once(('candidates',visitor['id'],start),lambda: student_login_booking_candidates(db,visitor,start))
+            home_candidates = once(('candidates',visitor['id'],start),lambda: student_login_booking_candidates(db,visitor,start,request_cache=request_cache))
         home_periods = {}
         offer_by_key = {}
         if not restriction:
@@ -2541,14 +2541,17 @@ def _catalog_on_date(f, request, db, visitor, *, raw_offers=False, joint=None, s
         for host in partner_hosts:
             host_id = int(host['id'])
             host_rules = once(('host_rules',host_id),lambda: row(db, """SELECT start_min_days,start_max_days,paid_max_months,
-                guest_max_days,budget_requires_study_end,require_student_dormitory_assignment
+                guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes
                 FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=host_id))
             if not host_rules or not once(('partner_allowed',selected_org,host_id),lambda: scalar(db,'SELECT dorm_booking.partner_can_book(:org,:host)',
                                              org=selected_org,host=host_id)):
                 continue
             partner_min_days = int(host_rules.get('start_min_days') if host_rules.get('start_min_days') is not None else 1)
             partner_start = f.check_in or (today + timedelta(days=partner_min_days))
-            partner_candidates = once(('partner_candidates',visitor['id'],partner_start,host_id),lambda: student_login_booking_candidates(db,visitor,partner_start,host_org_id=host_id))
+            host_earliest,host_latest=booking_start_window(today,host_rules)
+            if getattr(f,'arrival_window',False) and (not host_earliest<=partner_start<=host_latest or (f.available_only and host_rules.get('arrival_schedule_enabled') and not arrival_times_for_day(host_rules,partner_start)[0])):
+                continue
+            partner_candidates = once(('partner_candidates',visitor['id'],partner_start,host_id),lambda: student_login_booking_candidates(db,visitor,partner_start,host_org_id=host_id,request_cache=request_cache))
             if not partner_candidates:
                 continue
             max_finish = partner_candidates[0]['finish']
@@ -2732,7 +2735,7 @@ def _catalog_on_date(f, request, db, visitor, *, raw_offers=False, joint=None, s
             item['check_in'], item['check_out'] = ((start, finish) if item['organization_id'] == selected_org
                                                   else partner_periods.get(item['organization_id'], (start, finish)))
     if not skip_media:
-        catalog_attach_media(db,result,offers,include_categories=not (peer and f.include_facets))
+        catalog_attach_media(db,result,offers,include_categories=not f.summary_only and not (peer and f.include_facets))
     result.sort(key=lambda b: (b['min_price'] if b['min_price'] is not None else float('inf')) if sort.startswith('price') else b['free'],reverse=sort.endswith('desc'))
     placement_message = None
     if is_student and placement.get('enabled') and not placement_period_ok:
@@ -2854,7 +2857,8 @@ def _catalog_facets(f, request, db, visitor, *, joint=None, request_cache=None, 
     amenities = [{key: a[key] for key in ('id','code','name','amenity_group')}
                  for a in sorted(amenity_by_code.values(), key=lambda item: item['name'].casefold())]
     faculty_options = None
-    if visitor.get('organization_id'):
+    directory=[]
+    if visitor.get('organization_id') and not visitor.get('platform_support_mode'):
         directory = (joint.once(('faculty_directory',visitor['organization_id']),lambda: faculty_directory(db, visitor['organization_id']))
                      if joint is not None else request_cache.get(('faculty_directory',visitor['organization_id'])))
         if directory is None:
@@ -2875,13 +2879,14 @@ def _catalog_facets(f, request, db, visitor, *, joint=None, request_cache=None, 
     return {
         'districts': districts,
         'faculty_ids': faculty_options,
+        'faculty_directory': directory,
         'buildings': building_options(building_result),
         'categories': sorted(category_by_id.values(), key=lambda item: item['name'].casefold()),
         'amenities': amenities,
         **({'base_amenities': rows(db, """SELECT id,code,name,amenity_group
             FROM dorm_booking.amenity_definitions WHERE is_active
             AND (organization_id IS NULL OR organization_id=:org) ORDER BY name,id""",
-            org=visitor['organization_id'])} if joint is not None else {}),
+            org=visitor['organization_id'])} if visitor.get('organization_id') else {}),
         'capacities': capacity_values,
         'price_min': min(prices) if prices else None,
         'price_max': max(prices) if prices else None,
@@ -3532,8 +3537,10 @@ def validate_arrival_schedule(schedule, minutes):
             raise ValueError('Укажите рабочие и выходные дни.')
         if value['working']:
             start,end=arrival_minute(value.get('start')),arrival_minute(value.get('end'))
+            if end<=start:
+                raise ValueError('Время окончания должно быть позже времени начала.')
             if end-start<minutes:
-                raise ValueError('Время окончания должно быть позже начала; интервал должен помещаться в рабочий день.')
+                raise ValueError('Интервал приёма должен полностью помещаться в рабочий день.')
             normalized[str(day)]={'working':True,'start':value['start'],'end':value['end']}
         else:
             normalized[str(day)]={'working':False,'start':'09:00','end':'18:00'}
@@ -4331,13 +4338,17 @@ def my_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
                 booking['self_cancel_until'] = confirmed_at + timedelta(seconds=cancellation_seconds(booking.get('cancellation_hours_snapshot',DEFAULT_CANCELLATION_HOURS)))
                 booking['self_cancel_server_now'] = server_now
     if bookings:
-        payment_rows=rows(db,"""SELECT booking_id,state,capture_due_at,authorized_at,amount_minor,clock_timestamp() AS server_now
-            FROM dorm_booking.gpb_payment_orders WHERE booking_id=ANY(CAST(:ids AS bigint[]))""",
-            ids=[b['id'] for b in bookings if not b.get('bundle_id')])
-        payments={p['booking_id']:p for p in payment_rows}
+        payment_rows=rows(db,"""SELECT booking_id,bundle_id,state,capture_due_at,authorized_at,amount_minor,clock_timestamp() AS server_now
+            FROM dorm_booking.gpb_payment_orders WHERE booking_id=ANY(CAST(:ids AS bigint[])) OR bundle_id=ANY(CAST(:bundles AS bigint[]))""",
+            ids=[b['id'] for b in bookings if not b.get('bundle_id')],bundles=list({b['bundle_id'] for b in bookings if b.get('bundle_id')}))
+        payments={p['booking_id']:p for p in payment_rows if p['booking_id']}
+        bundle_payments={p['bundle_id']:p for p in payment_rows if p['bundle_id']}
         for booking in bookings:
-            p=payments.get(booking['id'])
+            p=payments.get(booking['id']) or bundle_payments.get(booking.get('bundle_id'))
             if not p: continue
+            if booking.get('bundle_id'):
+                booking['payment_status']=p['state']
+                continue
             booking['payment_provider']='GPB_TEST'
             booking['payment_status']=p['state']
             booking['payment_amount']=p['amount_minor']/100
@@ -9690,7 +9701,8 @@ def booking_start_window(today: date, rules: Optional[dict]) -> tuple[date, date
 def student_card_booking_period(db: Session, card: dict, check_in: date, *,
                                 host_org_id: Optional[int] = None,
                                 rules: Optional[dict] = None,
-                                policy: Optional[dict] = None) -> Optional[tuple[date, str, dict]]:
+                                policy: Optional[dict] = None,
+                                today: Optional[date] = None) -> Optional[tuple[date, str, dict]]:
     """Compute one ticket's valid stay window, including its assigned home period."""
     if not student_card_profile_eligible(card):
         return None
@@ -9702,7 +9714,7 @@ def student_card_booking_period(db: Session, card: dict, check_in: date, *,
         return None
     policy = policy if policy is not None else (
         student_settlement_policy(db, card, rules=rules) if not host_org_id else {'enabled': False})
-    today = student_booking_today(db)
+    today = today if today is not None else student_booking_today(db)
     if policy.get('enabled'):
         if (not policy.get('categories') or not policy.get('start_date') or not policy.get('end_date')
                 or check_in < policy['start_date'] or policy['end_date'] < today):
@@ -9741,9 +9753,14 @@ def student_card_booking_period(db: Session, card: dict, check_in: date, *,
 
 def student_login_booking_candidates(db: Session, user: dict, check_in: date, *,
                                      host_org_id: Optional[int] = None,
-                                     building_id: Optional[int] = None) -> list[dict]:
+                                     building_id: Optional[int] = None,
+                                     request_cache: Optional[dict] = None) -> list[dict]:
     """Eligible card profiles ordered by longest stay for a target building."""
-    cards = student_login_cards(db, user)
+    def cached(key,load):
+        if request_cache is None:return load()
+        if key not in request_cache:request_cache[key]=load()
+        return request_cache[key]
+    cards = cached(('period_cards',user['id']),lambda: student_login_cards(db,user))
     building = None
     if building_id is not None:
         building = row(db, """SELECT id,organization_id,settlement_category,gender_policy
@@ -9755,24 +9772,24 @@ def student_login_booking_candidates(db: Session, user: dict, check_in: date, *,
                           org=user['organization_id'],host=building['organization_id']):
                 return []
     rule_org = host_org_id or user['organization_id']
-    rules = row(db, """SELECT start_min_days,start_max_days,paid_max_months,
+    rules = cached(('period_rules',rule_org),lambda: row(db, """SELECT start_min_days,start_max_days,paid_max_months,
         budget_requires_study_end,require_student_dormitory_assignment
-        FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=rule_org)
+        FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=rule_org))
     if not rules:
         return []
-    today = student_booking_today(db)
+    today = cached(('period_today',),lambda: student_booking_today(db))
     earliest_start, latest_start = booking_start_window(today, rules)
     if not earliest_start <= check_in <= latest_start:
         return []
     candidates = []
     for card in cards:
-        policy = student_settlement_policy(db, card, rules=rules) if not host_org_id else {'enabled': False}
+        policy = cached(('period_policy',card['id'],rule_org),lambda: student_settlement_policy(db,card,rules=rules)) if not host_org_id else {'enabled': False}
         if building is not None:
-            allowed, _reason = student_card_building_permission(card, building, policy, student_booking_today(db))
+            allowed, _reason = student_card_building_permission(card, building, policy, today)
             if not allowed:
                 continue
         period = student_card_booking_period(db, card, check_in, host_org_id=host_org_id,
-                                             rules=rules, policy=policy)
+                                             rules=rules, policy=policy,today=today)
         if not period:
             continue
         finish, selection, policy = period
@@ -14008,7 +14025,8 @@ class GPBBundleStartIn(BookingBundleIn):
 
 
 def booking_cancel_hours(db, organization_id):
-    return scalar(db,"SELECT cancellation_hours FROM dorm_booking.booking_rules WHERE organization_id=:org",org=organization_id) or DEFAULT_CANCELLATION_HOURS
+    value=scalar(db,"SELECT cancellation_hours FROM dorm_booking.booking_rules WHERE organization_id=:org",org=organization_id)
+    return DEFAULT_CANCELLATION_HOURS if value is None else value
 
 
 def gpb_identity(u):
@@ -14120,7 +14138,7 @@ def gpb_visible(order):
             'cancellation_seconds':order.get('cancellation_seconds'),
             'amount_minor':order['amount_minor'],'currency':'RUB','capture_due_at':order.get('capture_due_at'),
             'failure_code':order.get('last_error') if order['state']=='FAILED' and order.get('last_error') in
-                ('BANK_DECLINED','CHECKOUT_EXPIRED','CHECKOUT_SUPERSEDED') else None,
+                ('BANK_DECLINED','BANK_HOLD_FAILED','CHECKOUT_EXPIRED','CHECKOUT_SUPERSEDED') else None,
             'expires_at':order.get('expires_at'),'message':{
                 'AWAITING':'Ожидаем подтверждения банка.',
                 'HELD':'Блокировка средств подтверждена. Бронирование оформлено.',
@@ -14152,6 +14170,7 @@ def gpb_start_bundle(body:GPBBundleStartIn,background_tasks:BackgroundTasks,db:S
 
 
 def gpb_start_order(body,kind,background_tasks,db,u):
+    from time import perf_counter
     roles(u,'STUDENT','GUEST');gpb_require_enabled()
     if kind=='BUNDLE':roles(u,'STUDENT')
     try:
@@ -14229,7 +14248,11 @@ def gpb_start_order(body,kind,background_tasks,db,u):
             fail('Срок отмены изменился. Обновите страницу оформления и проверьте условия.',409)
         if reuse and (reuse['host_organization_id']!=host or reuse['cancellation_seconds']!=seconds):
             fail('Условия оплаты изменились. Обновите страницу оформления и проверьте условия.',409)
-        if amount>0:GPB.check_permissions()
+        if amount>0:
+            precheck_started=perf_counter()
+            GPB.check_permissions()
+            precheck_ms=round((perf_counter()-precheck_started)*1000)
+
         if supersede:
             db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET state='FAILED',last_error='CHECKOUT_SUPERSEDED',
                 updated_at=clock_timestamp() WHERE id=:id AND state='AWAITING'
@@ -14247,6 +14270,7 @@ def gpb_start_order(body,kind,background_tasks,db,u):
                 db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET checkout_quota=CAST(:quota AS jsonb) WHERE id=:id"),
                            {'quota':json.dumps(checkout_quota),'id':reuse['id']})
             result={**gpb_visible(reuse),'payment_url':GPB.hosted_url(reuse['id'])}
+            if amount>0:gpb_audit(db,reuse,'START','INFO',f'PERMISSION_OK_MS:{precheck_ms}')
             db.commit();return result
         if amount==0:
             target=gpb_create_target(db,u,kind,draft,0,host,background_tasks,commit=True)
@@ -14260,6 +14284,7 @@ def gpb_start_order(body,kind,background_tasks,db,u):
           quota=json.dumps(checkout_quota) if checkout_quota is not None else None)
         result={**gpb_visible(p),'payment_url':GPB.hosted_url(order_id)}
         gpb_audit(db,p,'START','INFO','ORDER_CREATED')
+        gpb_audit(db,p,'START','INFO',f'PERMISSION_OK_MS:{precheck_ms}')
         db.commit();return result
     except HTTPException:
         db.rollback();raise
@@ -14614,7 +14639,7 @@ def gpb_check_available(request:Request,db:Session=Depends(db_session)):
             return reply(False,'price_or_provider_changed','Price or provider changed')
         gpb_trace_stage(request, 'db_bind_token')
         db.execute(text("""UPDATE dorm_booking.gpb_payment_orders SET bank_token=:token,
-            updated_at=clock_timestamp(),next_attempt_at=clock_timestamp() WHERE id=:id"""),{'token':token,'id':oid})
+            updated_at=clock_timestamp(),next_attempt_at=clock_timestamp()+interval '15 seconds' WHERE id=:id"""),{'token':token,'id':oid})
         gpb_trace_stage(request, 'db_commit')
         gpb_audit(db,{**p,'bank_token':token},'CPA','SUCCESS','accepted')
         db.commit()
@@ -14675,7 +14700,7 @@ def gpb_can_acknowledge_registration(order):
                     or order.get('last_error')=='UNEXPECTED_ONE_STAGE')
     if order['state']=='RELEASED':
         return True
-    return order['state']=='FAILED' and order.get('last_error')=='BANK_DECLINED'
+    return order['state']=='FAILED' and order.get('last_error') in ('BANK_DECLINED','BANK_HOLD_FAILED')
 
 
 @app.get('/gpb/paymentReg.html',include_in_schema=False)
@@ -14765,6 +14790,10 @@ def gpb_audit(db,p,stage,result,code,*,actor_id=None):
                  'host_organization_id':p.get('host_organization_id'),'student_login':login,
                  'booking_id':p.get('booking_id'),'bundle_id':p.get('bundle_id')}
         explanations={'ORDER_CREATED':'Заказ создан, ожидается CPA банка',
+            'TERMINAL_BOOKING_RELEASED':'Банк подтвердил отсутствие оплаты; бронь закрыта, место освобождено',
+            'FAILED:BANK_HOLD_FAILED':'Банк подтвердил отказ по связанной операции',
+            'RELEASED:BANK_HOLD_RELEASED':'Банк подтвердил отмену или полный возврат',
+            'REVIEW:TERMINAL_RECHECK_REQUIRED':'Автоматическая сверка не подтвердила окончательный статус; требуется проверка',
             'accepted':'CPA: обработчик сформировал положительный ответ',
             'already_bound':'CPA: повторный запрос для уже связанной операции',
             'order_expired':'Истёк срок оформления заказа',
@@ -14798,6 +14827,8 @@ def gpb_audit(db,p,stage,result,code,*,actor_id=None):
             'CAPTURED':'Списание подтверждено банком',
             'RELEASE_PENDING':'Ожидается отмена платежа или возврат',
             'RELEASED':'Отмена платежа или возврат подтверждены банком'}
+        if code.startswith('PERMISSION_OK_MS:') and code.split(':')[-1].isdigit():
+            details['elapsed_ms']=int(code.split(':')[-1]);explanations[code]='Проверка прав магазина успешно завершена до перехода к оплате'
         message='GPB '+stage+': '+code+' · '+explanations.get(code,'Проверить код операции')+(' · '+error if error and code!=error else '')+(' · '+oid if oid else '')+(' · '+login if login else '')
         event='GPB_'+stage
         # Avoid exhausting logs during repeated RP/worker retries; successful
@@ -14924,8 +14955,13 @@ def gpb_process_due(db,p):
         with db.begin_nested():
             gpb_reconcile_order(db,p)
     except SQLAlchemyError as exc:
-        gpb_retry(db,p,gpb_db_code(exc))
+        if gpb_sqlstate(exc)=='55P03':
+            db.execute(text("UPDATE dorm_booking.gpb_payment_orders SET next_attempt_at=clock_timestamp()+interval '15 seconds' WHERE id=:id"),{'id':p['id']})
+        else:
+            if p.get('last_error')=='TERMINAL_RECHECK_PENDING':gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
+            gpb_retry(db,p,gpb_db_code(exc))
     except (HTTPException,ValueError,TypeError,KeyError) as exc:
+        if p.get('last_error')=='TERMINAL_RECHECK_PENDING':gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
         gpb_retry(db,p,gpb_db_code(exc))
 
 
@@ -14937,28 +14973,105 @@ def gpb_authorization_time(details,now):
     return now
 
 
+def gpb_close_verified_terminal(db,p,state,error):
+    """Cancel only unconsumed reservations after authenticated terminal bank history.
+    This path never invokes capture, reversal or refund. Keep the order and links."""
+    bundle=p.get('bundle_id'); booking=p.get('booking_id')
+    if not bundle and not booking:
+        gpb_update(db,p,state,error);return
+    if bundle:
+        group=row(db,"SELECT id,status FROM dorm_booking.booking_bundles WHERE id=:id FOR UPDATE NOWAIT",id=bundle)
+        targets=rows(db,"SELECT id,status,actual_check_in_at FROM dorm_booking.bookings WHERE bundle_id=:id ORDER BY id FOR UPDATE NOWAIT",id=bundle)
+        if not group or not targets:
+            gpb_update(db,p,'REVIEW','BANK_TARGET_INCONSISTENT');return
+    else:
+        target=row(db,"SELECT id,status,actual_check_in_at FROM dorm_booking.bookings WHERE id=:id FOR UPDATE NOWAIT",id=booking)
+        targets=[target] if target else []
+        if not targets:
+            gpb_update(db,p,'REVIEW','BANK_TARGET_INCONSISTENT');return
+    if any(t['actual_check_in_at'] is not None or t['status'] in ('NO_SHOW','COMPLETED') for t in targets):
+        gpb_update(db,p,'REVIEW','BANK_FAILURE_AFTER_ARRIVAL');return
+    active=[t for t in targets if t['status'] in ('PENDING_ADMIN','CONFIRMED')]
+    if not active:
+        gpb_update(db,p,state,error);return
+    if bundle and group['status'] in ('CANCELLED','DECLINED','EXPIRED'):
+        gpb_update(db,p,'REVIEW','BANK_TARGET_INCONSISTENT');return
+    gpb_update(db,p,state,error)
+    db.execute(text("SELECT set_config('dorm_booking.gpb_verified_terminal_order',:id,true)"),{'id':p['id']})
+    if bundle:
+        before=bundle_event_snapshot(db,bundle)
+        if not scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED')",id=bundle):
+            fail('Не удалось закрыть общую заявку.',409)
+        bundle_events(db,bundle,before,'/internal/gpb/reconcile')
+    else:
+        context=_onec_booking_context(db,booking,p['host_organization_id'])
+        if not context:
+            fail('Не удалось найти связанную заявку.',409)
+        bed_id=context.get('bed_id');pool_id=context.get('pool_id')
+        before=_onec_bed_registry_row(db,context['organization_id'],bed_id) if bed_id else None
+        if not scalar(db,"UPDATE dorm_booking.bookings SET status='CANCELLED',cancelled_at=clock_timestamp() WHERE id=:id AND status IN ('PENDING_ADMIN','CONFIRMED') AND actual_check_in_at IS NULL RETURNING id",id=booking):
+            fail('Не удалось закрыть заявку.',409)
+        after=_onec_bed_registry_row(db,context['organization_id'],bed_id) if bed_id else None
+        _store_onec_system_event(db,{'event_id':str(uuid.uuid4()),'organization_id':context['organization_id'],
+            'source_method':'POST','source_path':'/internal/gpb/reconcile','source_status_code':200,
+            'event_type':'BOOKING_CANCELLED','booking_id':booking,'booking_mode':context['booking_mode'],
+            'bed_id':bed_id,'pool_id':pool_id,'previous_occupancy_status':(before or {}).get('occupancy_status') or ('SLOT_RESERVED' if pool_id else None),
+            'occupancy_status':(after or {}).get('occupancy_status') or ('SLOT_FREE' if pool_id else None),
+            'check_in_date':str(context['check_in_date'])[:10],'check_out_date':str(context['check_out_date'])[:10],
+            'summary':'Бронирование отменено: банк подтвердил отсутствие оплаты'})
+    gpb_audit(db,p,'STATE','INFO','TERMINAL_BOOKING_RELEASED')
+
+
+def gpb_verified_terminal(details,p,outcome):
+    """Return a terminal state only when the authenticated history is conclusive.
+    REFUND without a full amount is not proof of full reversal."""
+    if partial_release_detected(details,p['amount_minor']):return None
+    if details.get('amount') is not None or details.get('currency') is not None:
+        if not GPB.matching_amount(details,p):return None
+    if full_release_confirmed(details,p['amount_minor']) or (outcome=='RELEASED' and details.get('status')=='REVERSED'):
+        return ('RELEASED','BANK_HOLD_RELEASED')
+    if outcome=='FAILED':return ('FAILED','BANK_HOLD_FAILED')
+    return None
+
+
 def gpb_reconcile_order(db,p):
     # The caller locks this order with FOR UPDATE SKIP LOCKED. All writes, including
     # the link to the booking and its outbox event, are committed atomically.
     now=scalar(db,'SELECT clock_timestamp()')
     state=p['state']
+    legacy=(state=='REVIEW' and p.get('last_error') in ('HOLD_NOT_AVAILABLE','BANK_ALREADY_REVERSED','RELEASE_NEEDS_RECONCILIATION','TERMINAL_RECHECK_PENDING')) or (state in ('FAILED','RELEASED') and p.get('last_error')=='TERMINAL_RECHECK_PENDING')
     if state=='HELD':
         # Durable capture claim BEFORE any external capture request.
         if p['capture_due_at']<=now:gpb_update(db,p,'CAPTURE_PENDING')
         return
     if not p['bank_token']:
+        if legacy:
+            gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED');return
         if p['expires_at']<=now:gpb_update(db,p,'FAILED','CHECKOUT_EXPIRED')
         else:gpb_retry(db,p)
         return
     try: details=GPB.history(p['bank_token'])
-    except BankError as exc:gpb_retry(db,p,str(exc)[:80]);return
+    except BankError as exc:
+        if legacy:gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
+        else:gpb_retry(db,p,str(exc)[:80])
+        return
     if not GPB.matching(details,p):
         # A forged callback or unrelated transaction can never authorize a booking.
-        gpb_retry(db,p,'BANK_IDENTITY_UNVERIFIED');return
+        if legacy:gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
+        else:gpb_retry(db,p,'BANK_IDENTITY_UNVERIFIED')
+        return
     outcome=bank_outcome(details)
+    if legacy or ((p.get('booking_id') or p.get('bundle_id')) and state in ('CAPTURE_PENDING','RELEASE_PENDING')):
+        terminal=gpb_verified_terminal(details,p,outcome)
+        if terminal and terminal[0]=='FAILED' and (state=='RELEASE_PENDING' or state=='RELEASED' or p.get('last_error') in ('RELEASE_NEEDS_RECONCILIATION','BANK_ALREADY_REVERSED')):
+            terminal=None
+        if terminal:
+            gpb_close_verified_terminal(db,p,*terminal);return
+        if legacy:
+            gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED');return
     if state in ('AWAITING','CAPTURE_PENDING','RELEASE_PENDING') and partial_release_detected(details,p['amount_minor']):
         gpb_update(db,p,'REVIEW','PARTIAL_REFUND_NEEDS_RECONCILIATION');return
-    if state in ('AWAITING','RELEASE_PENDING') and (full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED'):
+    if state in ('AWAITING','RELEASE_PENDING') and (full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED') and not (p.get('booking_id') or p.get('bundle_id')):
         gpb_update(db,p,'RELEASED','BANK_ALREADY_REVERSED');return
     if outcome in ('HELD','CAPTURED') and not GPB.matching_amount(details,p):
         gpb_note_fault('ORDER','AMOUNT_OR_CURRENCY_MISMATCH')
@@ -14982,7 +15095,7 @@ def gpb_reconcile_order(db,p):
         # not when our worker may observe that already-authorized payment.
         # If reconciliation itself missed the whole cancellation period, do not
         # silently create a booking and immediately debit the user.
-        if at>p['expires_at'] or at+timedelta(seconds=p['cancellation_seconds'])<=now:
+        if at>p['expires_at'] or (p['cancellation_seconds']>0 and at+timedelta(seconds=p['cancellation_seconds'])<=now) or (p['cancellation_seconds']==0 and now>p['expires_at']):
             gpb_update(db,p,'RELEASE_PENDING','CHECKOUT_EXPIRED_AFTER_HOLD',authorized_at=at);return
         user=gpb_user(db,p)
         if not user or gpb_identity(user)!=p['identity_key']:
@@ -15009,7 +15122,7 @@ def gpb_reconcile_order(db,p):
                     expected_quota={k:p['checkout_quota'][k] for k in ('pool_id','slot_id','check_in','check_out')}
                     if actual_quota!=expected_quota:
                         fail('Период или место в пуле изменились. Требуется новая оплата.',409)
-                gpb_update(db,p,'HELD',authorized_at=at,capture_due_at=at+timedelta(seconds=p['cancellation_seconds']),**target)
+                gpb_update(db,p,'HELD' if p['cancellation_seconds'] else 'CAPTURE_PENDING',authorized_at=at,capture_due_at=at+timedelta(seconds=p['cancellation_seconds']),**target)
         except HTTPException as exc:
             sqlstate=gpb_sqlstate(exc)
             if exc.status_code>=500 or (sqlstate and not gpb_is_business_db_error(exc)):
@@ -15020,11 +15133,11 @@ def gpb_reconcile_order(db,p):
         return
     if state=='CAPTURE_PENDING':
         if outcome=='CAPTURED':
-            if full_release_confirmed(details,p['amount_minor']):gpb_update(db,p,'REVIEW','BANK_ALREADY_REVERSED')
+            if full_release_confirmed(details,p['amount_minor']):gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
             else:gpb_update(db,p,'CAPTURED')
             return
         if outcome!='HELD':
-            if outcome in ('FAILED','RELEASED'):gpb_update(db,p,'REVIEW','HOLD_NOT_AVAILABLE')
+            if outcome in ('FAILED','RELEASED'):gpb_update(db,p,'REVIEW','TERMINAL_RECHECK_REQUIRED')
             else:gpb_retry(db,p)
             return
         try:
@@ -15038,7 +15151,7 @@ def gpb_reconcile_order(db,p):
         return
     if state=='RELEASE_PENDING':
         if full_release_confirmed(details,p['amount_minor']) or outcome=='RELEASED':
-            gpb_update(db,p,'RELEASED');return
+            gpb_update(db,p,'REVIEW','RELEASE_NEEDS_RECONCILIATION');return
         if outcome not in ('HELD','CAPTURED'):
             # A timeout alone is not proof that the bank lifted authorization.
             if outcome=='FAILED':gpb_update(db,p,'REVIEW','RELEASE_NEEDS_RECONCILIATION')
@@ -15090,7 +15203,10 @@ def start_gpb_payment_worker():
                     if stop.is_set():break
                     with Session(engine) as db:
                         p=row(db,"""SELECT * FROM dorm_booking.gpb_payment_orders
-                          WHERE state IN ('AWAITING','HELD','CAPTURE_PENDING','RELEASE_PENDING')
+                          WHERE (state IN ('AWAITING','HELD','CAPTURE_PENDING','RELEASE_PENDING')
+                            OR (((state='REVIEW' AND last_error IN ('HOLD_NOT_AVAILABLE','BANK_ALREADY_REVERSED','RELEASE_NEEDS_RECONCILIATION','TERMINAL_RECHECK_PENDING'))
+                                OR (state IN ('FAILED','RELEASED') AND last_error='TERMINAL_RECHECK_PENDING'))
+                                AND (booking_id IS NOT NULL OR bundle_id IS NOT NULL)))
                           AND next_attempt_at<=clock_timestamp() ORDER BY next_attempt_at,id
                           LIMIT 1 FOR UPDATE SKIP LOCKED""")
                         if not p:break
@@ -15191,6 +15307,34 @@ def admin_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_us
                               guest_max_days=7,budget_requires_study_end=False,require_student_dormitory_assignment=False,booking_offset_enabled=False,booking_offset_percent=0,cancellation_hours=DEFAULT_CANCELLATION_HOURS,arrival_schedule_enabled=False,arrival_schedule=DEFAULT_ARRIVAL_SCHEDULE,arrival_slot_minutes=30))}
 
 
+class ArrivalScheduleSettings(BaseModel):
+    arrival_schedule_enabled: bool
+    arrival_schedule: dict
+    arrival_slot_minutes: int = Field(ge=1,le=180)
+
+
+@app.put('/api/admin/arrival-schedule')
+def admin_save_arrival_schedule(body:ArrivalScheduleSettings,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+    oid=org_admin(u)
+    try:
+        schedule=validate_arrival_schedule(body.arrival_schedule,body.arrival_slot_minutes)
+    except ValueError as exc:
+        fail(str(exc),422)
+    try:
+        if not scalar(db,"""UPDATE dorm_booking.booking_rules SET arrival_schedule_enabled=:enabled,
+            arrival_schedule=CAST(:schedule AS jsonb),arrival_slot_minutes=:minutes
+            WHERE organization_id=:org RETURNING organization_id""",
+            enabled=body.arrival_schedule_enabled,schedule=json.dumps(schedule),minutes=body.arrival_slot_minutes,org=oid):
+            fail('Сначала сохраните основные правила бронирования.',409)
+        log(db,u,'BOOKING_RULES_UPDATED','booking_rules',oid,'Режим работы отдела поселения')
+        db.commit()
+        return {'arrival_schedule_enabled':body.arrival_schedule_enabled,'arrival_schedule':schedule,
+                'arrival_slot_minutes':body.arrival_slot_minutes}
+    except SQLAlchemyError as exc:
+        db.rollback()
+        raise wrap_db_error(exc)
+
+
 @app.put('/api/admin/booking-rules')
 def admin_update_booking_rules(body:BookingRulesSettings,
                                db:Session=Depends(db_session),u:dict=Depends(current_user)):
@@ -15239,11 +15383,12 @@ def admin_update_booking_rules(body:BookingRulesSettings,
           booking_offset_enabled=COALESCE(:offset_enabled,booking_rules.booking_offset_enabled),
           booking_offset_percent=COALESCE(:offset_percent,booking_rules.booking_offset_percent),
           cancellation_hours=COALESCE(:cancel_hours,booking_rules.cancellation_hours),
-          arrival_schedule_enabled=EXCLUDED.arrival_schedule_enabled,arrival_schedule=EXCLUDED.arrival_schedule,
-          arrival_slot_minutes=EXCLUDED.arrival_slot_minutes"""),
+          arrival_schedule_enabled=CASE WHEN :has_schedule_enabled THEN EXCLUDED.arrival_schedule_enabled ELSE booking_rules.arrival_schedule_enabled END,
+          arrival_schedule=CASE WHEN :has_schedule THEN EXCLUDED.arrival_schedule ELSE booking_rules.arrival_schedule END,
+          arrival_slot_minutes=CASE WHEN :has_minutes THEN EXCLUDED.arrival_slot_minutes ELSE booking_rules.arrival_slot_minutes END"""),
           {'org':oid,'min':body.start_min_days,'max':body.start_max_days,
            'months':body.paid_max_months,'days':body.guest_max_days,
-           'study':body.budget_requires_study_end,'placement':require_placement,'offset_enabled':body.booking_offset_enabled,'offset_percent':body.booking_offset_percent,'cancel_hours':body.cancellation_hours,'schedule_enabled':schedule_enabled,'schedule':json.dumps(schedule),'minutes':minutes})
+           'study':body.budget_requires_study_end,'placement':require_placement,'offset_enabled':body.booking_offset_enabled,'offset_percent':body.booking_offset_percent,'cancel_hours':body.cancellation_hours,'schedule_enabled':schedule_enabled,'schedule':json.dumps(schedule),'minutes':minutes,'has_schedule_enabled':body.arrival_schedule_enabled is not None,'has_schedule':body.arrival_schedule is not None,'has_minutes':body.arrival_slot_minutes is not None})
         log(db,u,'BOOKING_RULES_UPDATED','booking_rules',oid)
         db.commit()
         return {'ok':True}

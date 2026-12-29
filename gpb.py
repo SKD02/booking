@@ -14,9 +14,9 @@ import urllib.request
 import urllib.error
 
 TEST_HOST = 'https://lt.pga.gazprombank.ru'
-MAX_CANCELLATION_HOURS = Decimal('24.00')
+MAX_CANCELLATION_HOURS = Decimal('168.00')
 DEFAULT_CANCELLATION_HOURS = Decimal('24.00')
-MIN_CANCELLATION_HOURS = Decimal('0.01')
+MIN_CANCELLATION_HOURS = Decimal('0.00')
 
 def cancellation_seconds(value):
     hours = Decimal(str(value))
@@ -60,6 +60,8 @@ class GPBClient:
         self._session = None
         self._session_at = 0
         self._permission_at = 0
+        self._permission_failure = None
+        self._permission_failed_at = 0
         self._lock = threading.RLock()
         self._transport = request or self._http
         if self.enabled:
@@ -116,7 +118,23 @@ class GPBClient:
             if self._permission_at and time.monotonic() - self._permission_at < 60:
                 return
 
-            data = self.call('GET', '/merchant/statistics/permission')
+            if self._permission_failure and time.monotonic()-self._permission_failed_at<30:
+                raise BankError(self._permission_failure)
+            try:
+                data = self.call('GET', '/merchant/statistics/permission')
+            except BankError as exc:
+                if str(exc) not in ('BANK_UNAVAILABLE','BANK_HTTP_502','BANK_HTTP_503','BANK_HTTP_504'):
+                    raise
+                # One retry of the read-only permission check after a transient fault.
+                # Drop the old session to check a fresh authenticated connection.
+                self._session = None
+                try:
+                    data = self.call('GET', '/merchant/statistics/permission')
+                except BankError as retry:
+                    self._permission_failure=str(retry)
+                    self._permission_failed_at=time.monotonic()
+                    raise
+            self._permission_failure=None
             merchants = data.get('merchants') or []
             if not isinstance(merchants, list) or not all(isinstance(m, dict) for m in merchants):
                 raise BankError('INVALID_BANK_RESPONSE')
