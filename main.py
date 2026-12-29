@@ -543,7 +543,9 @@ def wrap_db_error(exc):
         return HTTPException(409, 'Операция конфликтует с существующими данными. Проверьте уникальность номера и связанные объекты.')
     # Expected business-rule exceptions from PostgreSQL must be clear to the person.
     business_errors = (
-        ('GPB_CANCEL_WINDOW_CLOSED','Платёж уже списывается или срок холда истёк. Для отмены оплаченной заявки требуется отдельное решение по возврату.'),
+        ('GPB_CANCEL_WINDOW_CLOSED','Отмена недоступна после предполагаемого прибытия, заселения или закрытия заявки.'),
+        ('GPB_CANCEL_CONDITIONS_CHANGED','Условия отмены изменились. Обновите страницу и подтвердите отмену повторно.'),
+        ('GPB_ARRIVAL_PAYMENT_NOT_CONFIRMED','Невозможно заселить: платёж не подтверждён или отменяется.'),
         ('Новое правило этажа конфликтует', 'Ограничение по полу этажа противоречит характеристикам здания или комнат.'),
         ('Конфликт распределения по полу', 'Ограничения по полу здания, этажа, блока и комнаты несовместимы. Исправьте их перед сохранением.'),
         ('Конфликт правил размещения по полу', 'Ограничение по полу противоречит параметрам вышестоящего уровня.'),
@@ -1489,15 +1491,20 @@ def select_student_card(body: StudentCardSelectIn, request: Request, response: R
 
 
 @app.get('/api/account/booking-rules')
-def my_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_user), building_id: Optional[int]=None):
+def my_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_user), building_id: Optional[int]=None, mode: Optional[str]=None, offer_id: Optional[int]=None):
     roles(u,'STUDENT','GUEST')
+    if mode is not None or offer_id is not None:
+        if not mode or offer_id is None: fail('Укажите вариант размещения',422)
+        building_id=require_guest_offer(db,u,mode,offer_id)
     host_org_id = partner_host_id(db, u, building_id) if building_id else None
     value=row(db,"""SELECT start_min_days,start_max_days,paid_max_months,guest_max_days,
-        budget_requires_study_end,require_student_dormitory_assignment,cancellation_hours FROM dorm_booking.booking_rules
+        budget_requires_study_end,require_student_dormitory_assignment,cancellation_hours,arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes FROM dorm_booking.booking_rules
         WHERE organization_id=:org""",org=host_org_id or u['organization_id'])
     if not value:
         fail('Правила бронирования ещё не настроены',409)
+    value['building_id'] = building_id
     value['today'] = clock_date(db)
+    value['min_arrival_date'],value['max_arrival_date']=booking_start_window(value['today'],value)
     value['partner_rules'] = bool(host_org_id)
     if host_org_id:
         value['require_student_dormitory_assignment'] = student_dormitory_assignment_required(db, u['organization_id'])
@@ -1544,7 +1551,7 @@ def guest_permitted_view_period(db: Session, visitor: dict, start: Optional[date
         if not access:
             return start, finish or start + timedelta(days=limit_days), False
     actual_finish = finish or min(access['ends'], start + timedelta(days=limit_days))
-    eligible = (start >= earliest and start >= access['starts']
+    eligible = (earliest <= start <= booking_start_window(clock_date(db),rules)[1] and start >= access['starts']
                 and actual_finish <= access['ends']
                 and actual_finish <= start + timedelta(days=limit_days)
                 and actual_finish > start)
@@ -1618,6 +1625,7 @@ def verify_catalog_student_card(visitor: Optional[dict], expected_card_id: Optio
 
 
 class SearchFilters(BaseModel):
+    arrival_window: bool = False  # Catalog browsing, not a single dated quote.
     include_facets: bool = False  # Calculate results and facets together when requested.
     summary_only: bool = False  # Map/list page needs category labels, not individual offers.
     roommate_invitation_id: Optional[int] = Field(default=None, gt=0)
@@ -2265,7 +2273,122 @@ def joint_room_offers(offers, peer_offers, peer_login):
     return result
 
 
+def merge_catalog_arrival_days(results, sort):
+    """Union physical offers across dates, never sum the same bed/pool per day."""
+    buildings = {}
+    per_building = {}
+    for day, result in results:
+        for source in result.get('buildings', []):
+            bid = source['id']
+            if bid not in buildings:
+                buildings[bid] = dict(source, offers=[], free=0, min_price=None, available_arrival_dates=[])
+                per_building[bid] = {}
+            target = buildings[bid]
+            if source.get('category_photos'):
+                target.setdefault('category_photos', {}).update(source['category_photos'])
+            if not source.get('offers'):
+                continue
+            if not target['available_arrival_dates']:
+                target['check_in'] = source.get('check_in') or day
+                target['check_out'] = source.get('check_out') or result.get('check_out')
+            target['available_arrival_dates'].append(day)
+            for offer in source['offers']:
+                key = (offer['mode'], offer['offer_id'])
+                count = int(offer.get('free_quantity') if offer.get('free_quantity') is not None else 1)
+                old = per_building[bid].get(key)
+                price = float(offer['monthly_amount'])
+                if old is None:
+                    old = dict(offer, check_in=day, check_out=source.get('check_out') or result.get('check_out'),
+                               available_arrival_dates=[], _range_count=count)
+                    per_building[bid][key] = old
+                old['available_arrival_dates'].append(day)
+                old['_range_count'] = max(old['_range_count'], count)
+                # Retain the earliest valid arrival and its offer attributes.
+                if target['min_price'] is None or price < target['min_price']:
+                    target['min_price'] = price
+                    target['price_unit'] = offer.get('billing_unit','MONTH')
+    for bid, target in buildings.items():
+        for offer in per_building[bid].values():
+            count = offer.pop('_range_count')
+            target['free'] += count
+            if offer['mode'] == 'QUOTA':
+                offer['free_quantity'] = count
+            target['offers'].append(offer)
+    result = list(buildings.values())
+    result.sort(key=lambda b: (b['min_price'] if b['min_price'] is not None else float('inf'))
+                if sort.startswith('price') else b['free'], reverse=sort.endswith('desc'))
+    return result
+
+
+def catalog_attach_media(db,result,offers,*,include_categories=True):
+    # Real photographs only. Never substitute images of a different building.
+    if result:
+        photos = rows(db, """SELECT DISTINCT ON (building_id) building_id,relative_path
+          FROM dorm_booking.media_files WHERE building_id=ANY(:ids)
+          ORDER BY building_id,is_primary DESC,sort_order,id""", ids=[b['id'] for b in result])
+        by_building = {p['building_id']:p['relative_path'] for p in photos}
+        for item in result:
+            path = by_building.get(item['id'])
+            item['photo_url'] = media_location(path) if path else None
+    if offers and include_categories:
+        category_ids=sorted({o['category_id'] for o in offers if o.get('category_id') is not None})
+        if category_ids:
+            images=rows(db,"""SELECT organization_id,comfort_category_id,relative_path,original_filename
+                FROM dorm_booking.media_files WHERE comfort_category_id=ANY(:ids)
+                ORDER BY is_primary DESC,sort_order,id""",ids=category_ids)
+            grouped={}
+            for image in images:
+                key=(image['organization_id'],image['comfort_category_id'])
+                grouped.setdefault(key,[]).append({'relative_path':media_location(image['relative_path']),
+                    'original_filename':image['original_filename']})
+            for building in result:
+                building['category_photos']={str(o['category_id']):grouped[(building['organization_id'],o['category_id'])]
+                    for o in building.get('offers',[]) if (building['organization_id'],o.get('category_id')) in grouped}
+
+
 def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_media=False, request_cache=None):
+    if not getattr(f,'arrival_window',False) or f.check_in is not None or not visitor or raw_offers:
+        return _catalog_on_date(f,request,db,visitor,raw_offers=raw_offers,joint=joint,
+                                skip_media=skip_media,request_cache=request_cache)
+    if request_cache is None: request_cache={}
+    today=clock_date(db)
+    # All organizations are limited to 7 days, each daily search independently
+    # enforces the host's own arrival window, full technical stay, permissions,
+    # tariff and checkout holds. Joint matching takes place BEFORE deduplication.
+    daily=[]
+    for offset in range(8):
+        day=today+timedelta(days=offset)
+        current=f.model_copy(update={'check_in':day,'check_out':None})
+        result=_catalog_on_date(current,request,db,visitor,joint=joint,
+            skip_media=True,request_cache=request_cache)
+        # A closed office day is not an arrival opportunity; cache by host.
+        visible=[]
+        for b in result['buildings']:
+            key=('range_schedule',b['organization_id'])
+            if key not in request_cache:
+                request_cache[key]=row(db,"SELECT arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes FROM dorm_booking.booking_rules WHERE organization_id=:org",org=b['organization_id']) or {}
+            config=request_cache[key]
+            if config.get('arrival_schedule_enabled') and not arrival_times_for_day(config,day)[0]:
+                if not f.available_only:
+                    visible.append(dict(b,offers=[],free=0,min_price=None))
+            else:
+                visible.append(b)
+        daily.append((day,dict(result,buildings=visible)))
+    buildings=merge_catalog_arrival_days(daily,f.sort)
+    if not skip_media:
+        catalog_attach_media(db,buildings,[o for b in buildings for o in b['offers']],
+                             include_categories=not ((f.roommate_invitation_id or f.joint_invitation_ids) and f.include_facets))
+    first=daily[0][1]
+    eligible=any(x.get('placement_restriction',{}).get('eligible') for _,x in daily)
+    placement=dict(first.get('placement_restriction',{}),eligible=eligible)
+    if eligible and not placement.get('settlement_blocked'):
+        placement['message']=None
+    return {**first,'buildings':buildings,'arrival_window':True,'check_in':today,
+            'check_out':today+timedelta(days=7),'total_free':sum(b['free'] for b in buildings),
+            'offers_count':sum(len(b['offers']) for b in buildings),'placement_restriction':placement}
+
+
+def _catalog_on_date(f, request, db, visitor, *, raw_offers=False, joint=None, skip_media=False, request_cache=None):
     verify_catalog_student_card(visitor, f.student_card_id)
     if (f.roommate_invitation_id or f.joint_invitation_ids) and joint is None:
         joint = JointCatalogContext(db)
@@ -2345,7 +2468,7 @@ def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_medi
             FROM dorm_booking.booking_rules WHERE organization_id=:org""", org=visitor['organization_id'])) or {}
         today = once(('today',),lambda: clock_date(db))
         earliest_start, latest_start = booking_start_window(today, home_rules)
-        if f.check_in is not None and not earliest_start <= f.check_in <= latest_start:
+        if f.check_in is not None and not earliest_start <= f.check_in <= latest_start and not (getattr(f,'arrival_window',False) or f.building_id):
             fail(f'Дата заселения должна быть в диапазоне {earliest_start.isoformat()} — {latest_start.isoformat()} согласно правилам организации.', 422)
         default_start = earliest_start
         placement_enabled = bool(home_rules.get('require_student_dormitory_assignment'))
@@ -2368,6 +2491,8 @@ def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_medi
                 return joint.offers(parameters)
             return regular_offers(parameters)
         if restriction:
+            home_candidates = []
+        elif f.check_in is not None and not earliest_start <= f.check_in <= latest_start:
             home_candidates = []
         elif f.check_in is None:
             home_candidates = once(('candidates_default',visitor['id'],default_start),lambda: student_login_catalog_candidates(db,visitor,default_start))
@@ -2551,7 +2676,7 @@ def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_medi
                         continue
                     candidates = (student_login_catalog_candidates(db,visitor,default_start,building_id=building['id'])
                                   if f.check_in is None else
-                                  student_login_booking_candidates(db,visitor,start,building_id=building['id']))
+                                  student_login_booking_candidates(db,visitor,f.check_in,building_id=building['id']))
                     if not candidates:
                         continue
                     building['_student_check_in'] = candidates[0]['start']
@@ -2594,38 +2719,20 @@ def _catalog(f, request, db, visitor, *, raw_offers=False, joint=None, skip_medi
                 period = partner_periods.get(item['organization_id'])
             if period and not peer:
                 item['check_in'],item['check_out'] = period
+            elif peer and item.get('offers'):
+                item['check_in'] = item['offers'][0].get('_student_check_in') or start
+                item['check_out'] = item['offers'][0].get('_student_check_out') or finish
             item.pop('_student_check_in',None)
             item.pop('_student_check_out',None)
             for offer in item.get('offers',[]):
                 offer.pop('_student_check_in',None)
                 offer.pop('_student_check_out',None)
-    elif placement.get('enabled'):
+    elif placement.get('enabled') or is_guest or getattr(f,'arrival_window',False):
         for item in result:
             item['check_in'], item['check_out'] = ((start, finish) if item['organization_id'] == selected_org
                                                   else partner_periods.get(item['organization_id'], (start, finish)))
-    # Real photographs only. Never substitute images of a different building.
-    if result and not skip_media:
-        photos = rows(db, """SELECT DISTINCT ON (building_id) building_id,relative_path
-          FROM dorm_booking.media_files WHERE building_id=ANY(:ids)
-          ORDER BY building_id,is_primary DESC,sort_order,id""", ids=[b['id'] for b in result])
-        by_building = {p['building_id']:p['relative_path'] for p in photos}
-        for item in result:
-            path = by_building.get(item['id'])
-            item['photo_url'] = media_location(path) if path else None
-    if offers and not skip_media and not (peer and f.include_facets):
-        category_ids=sorted({o['category_id'] for o in offers if o.get('category_id') is not None})
-        if category_ids:
-            images=rows(db,"""SELECT organization_id,comfort_category_id,relative_path,original_filename
-                FROM dorm_booking.media_files WHERE comfort_category_id=ANY(:ids)
-                ORDER BY is_primary DESC,sort_order,id""",ids=category_ids)
-            grouped={}
-            for image in images:
-                key=(image['organization_id'],image['comfort_category_id'])
-                grouped.setdefault(key,[]).append({'relative_path':media_location(image['relative_path']),
-                    'original_filename':image['original_filename']})
-            for building in result:
-                building['category_photos']={str(o['category_id']):grouped[(building['organization_id'],o['category_id'])]
-                    for o in building.get('offers',[]) if (building['organization_id'],o.get('category_id')) in grouped}
+    if not skip_media:
+        catalog_attach_media(db,result,offers,include_categories=not (peer and f.include_facets))
     result.sort(key=lambda b: (b['min_price'] if b['min_price'] is not None else float('inf')) if sort.startswith('price') else b['free'],reverse=sort.endswith('desc'))
     placement_message = None
     if is_student and placement.get('enabled') and not placement_period_ok:
@@ -3404,48 +3511,109 @@ def booking_period_for_person(
 
 
 ARRIVAL_TIMES = tuple(f'{m//60:02d}:{m%60:02d}' for m in range(9*60,18*60+1,30))
+DEFAULT_ARRIVAL_SCHEDULE = {str(day):{'working':day<5,'start':'09:00','end':'18:00'} for day in range(7)}
+
+
+def arrival_minute(value):
+    if not isinstance(value,str) or not re.fullmatch(r'(?:[01][0-9]|2[0-3]):[0-5][0-9]',value):
+        raise ValueError('Неверный формат времени. Используйте ЧЧ:ММ.')
+    return int(value[:2])*60+int(value[3:])
+
+
+def validate_arrival_schedule(schedule, minutes):
+    if isinstance(minutes,bool) or not isinstance(minutes,int) or not 1<=minutes<=180:
+        raise ValueError('Среднее время приёма заявки: от 1 до 180 минут.')
+    if not isinstance(schedule,dict) or set(schedule)!=set(DEFAULT_ARRIVAL_SCHEDULE):
+        raise ValueError('Укажите график на все семь дней недели.')
+    normalized={}
+    for day in range(7):
+        value=schedule[str(day)]
+        if not isinstance(value,dict) or type(value.get('working')) is not bool:
+            raise ValueError('Укажите рабочие и выходные дни.')
+        if value['working']:
+            start,end=arrival_minute(value.get('start')),arrival_minute(value.get('end'))
+            if end-start<minutes:
+                raise ValueError('Время окончания должно быть позже начала; интервал должен помещаться в рабочий день.')
+            normalized[str(day)]={'working':True,'start':value['start'],'end':value['end']}
+        else:
+            normalized[str(day)]={'working':False,'start':'09:00','end':'18:00'}
+    if not any(value['working'] for value in normalized.values()):
+        raise ValueError('Укажите хотя бы один рабочий день.')
+    return normalized
+
+
+def arrival_times_for_day(org, day):
+    if not org.get('arrival_schedule_enabled'):
+        return ARRIVAL_TIMES,30
+    minutes=org['arrival_slot_minutes']
+    schedule=validate_arrival_schedule(org['arrival_schedule'],minutes)
+    value=schedule[str(day.weekday())]
+    if not value['working']: return (),minutes
+    start,end=arrival_minute(value['start']),arrival_minute(value['end'])
+    return tuple(f'{m//60:02d}:{m%60:02d}' for m in range(start,end-minutes+1,minutes)),minutes
 
 
 def arrival_organization(db, building_id):
-    info=row(db,"""SELECT o.id, o.timezone FROM dorm_booking.buildings b
-        JOIN dorm_booking.organizations o ON o.id=b.organization_id WHERE b.id=:id""",id=building_id)
+    info=row(db,"""SELECT o.id, o.timezone,br.start_min_days,br.start_max_days,
+        br.arrival_schedule_enabled,br.arrival_schedule,br.arrival_slot_minutes
+        FROM dorm_booking.buildings b JOIN dorm_booking.organizations o ON o.id=b.organization_id
+        LEFT JOIN dorm_booking.booking_rules br ON br.organization_id=o.id WHERE b.id=:id""",id=building_id)
     if not info: fail('Общежитие не найдено',404)
     return info
 
 
-def arrival_slot_timestamp(day, value, zone):
-    if value not in ARRIVAL_TIMES:
-        fail('Выберите время прибытия с 09:00 до 18:00 с шагом 30 минут.',422)
+def validate_arrival_day(db,org,day):
+    if org.get('start_min_days') is None or org.get('start_max_days') is None:
+        fail('Правила бронирования ещё не настроены',409)
+    earliest,latest=booking_start_window(clock_date(db),org)
+    if not earliest<=day<=latest:
+        fail(f'Дата заселения должна быть в диапазоне {earliest.isoformat()} — {latest.isoformat()}.',422)
+    return earliest,latest
+
+
+def arrival_slot_timestamp(day, value, zone, allowed=None):
+    if value not in (ARRIVAL_TIMES if allowed is None else allowed):
+        fail('Выберите время прибытия из доступных интервалов отдела поселения.',422)
     return datetime.combine(day, datetime_time.fromisoformat(value), tzinfo=ZoneInfo(zone))
 
 
 def arrival_slots(db, org, day):
+    earliest,latest=validate_arrival_day(db,org,day)
     zone=ZoneInfo(org['timezone'])
     start=datetime.combine(day,datetime_time.min,tzinfo=zone)
     end=datetime.combine(day+timedelta(days=1),datetime_time.min,tzinfo=zone)
     now=scalar(db,'SELECT clock_timestamp()')
-    taken={x['planned_arrival_at'] for x in rows(db,"""SELECT DISTINCT planned_arrival_at
+    times,minutes=arrival_times_for_day(org,day)
+    taken=rows(db,"""SELECT planned_arrival_at,arrival_duration_minutes
         FROM dorm_booking.bookings WHERE organization_id=:org AND status IN ('PENDING_ADMIN','CONFIRMED')
-        AND planned_arrival_at>=:start AND planned_arrival_at<:end""",org=org['id'],start=start,end=end)}
+        AND planned_arrival_at<:end AND planned_arrival_at+arrival_duration_minutes*interval '1 minute'>:start""",
+        org=org['id'],start=start,end=end)
     slots=[]
-    for value in ARRIVAL_TIMES:
-        stamp=arrival_slot_timestamp(day,value,org['timezone'])
-        state='PAST' if stamp<=now else 'TAKEN' if stamp in taken else 'AVAILABLE'
+    for value in times:
+        stamp=arrival_slot_timestamp(day,value,org['timezone'],times)
+        occupied=any(item['planned_arrival_at']<stamp+timedelta(minutes=minutes)
+                     and item['planned_arrival_at']+timedelta(minutes=item['arrival_duration_minutes'])>stamp for item in taken)
+        state='PAST' if stamp<=now else 'TAKEN' if occupied else 'AVAILABLE'
         slots.append({'time':value,'status':state,'starts_at':stamp})
-    return {'timezone':org['timezone'],'server_now':now,'slots':slots}
+    return {'timezone':org['timezone'],'server_now':now,'slots':slots,'slot_minutes':minutes,
+            'min_arrival_date':earliest,'max_arrival_date':latest,'closed_day':not times}
 
 
 def reserve_arrival_slot(db, org, day, value):
-    stamp=arrival_slot_timestamp(day,value,org['timezone'])
-    # All reservations for one appointment use the same transaction-scoped lock.
-    # A group shares a slot; different applications cannot share it.
+    validate_arrival_day(db,org,day)
+    times,minutes=arrival_times_for_day(org,day)
+    stamp=arrival_slot_timestamp(day,value,org['timezone'],times)
+    # One organization/day lock serializes overlapping slots even after a change
+    # of step from 30 to 15 minutes. A group shares one appointment.
     db.execute(text("SELECT pg_advisory_xact_lock(hashtext(:scope),hashtext(:slot))"),
-        {'scope':f'arrival:{org["id"]}','slot':stamp.isoformat()})
+        {'scope':f'arrival:{org["id"]}','slot':day.isoformat()})
     if stamp<=scalar(db,'SELECT clock_timestamp()'):
         fail('Выбранное время прибытия уже прошло. Выберите другое время.',409)
     if scalar(db,"""SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings
-        WHERE organization_id=:org AND planned_arrival_at=:stamp AND status IN ('PENDING_ADMIN','CONFIRMED'))""",
-        org=org['id'],stamp=stamp):
+        WHERE organization_id=:org AND status IN ('PENDING_ADMIN','CONFIRMED')
+        AND planned_arrival_at<:end
+        AND planned_arrival_at+arrival_duration_minutes*interval '1 minute'>:stamp)""",
+        org=org['id'],stamp=stamp,end=stamp+timedelta(minutes=minutes)):
         fail('Это время прибытия уже занято. Выберите другое время.',409)
     return stamp
 
@@ -3515,7 +3683,9 @@ def _create_booking(body, background_tasks, db, u, *, commit=True, expected_mino
         fail('Объект бронирования не найден',404)
     if expected_host is not None and booking_org_id!=expected_host:
         fail('Организация предоставления места изменилась. Требуется новая оплата.',409)
-    planned_arrival=reserve_arrival_slot(db,arrival_organization(db,booking_building_id),body.check_in,body.arrival_time)
+    arrival_org=arrival_organization(db,booking_building_id)
+    planned_arrival=reserve_arrival_slot(db,arrival_org,body.check_in,body.arrival_time)
+    arrival_duration=arrival_times_for_day(arrival_org,body.check_in)[1]
     previous_bed_status = None
     if bed_id:
         before = _onec_bed_registry_row(db, int(booking_org_id), bed_id)
@@ -3535,7 +3705,7 @@ def _create_booking(body, background_tasks, db, u, *, commit=True, expected_mino
             actual=scalar(db,'SELECT booking_amount FROM dorm_booking.bookings WHERE id=:id',id=bid)
             if actual is None or minor_units(actual)!=expected_minor:
                 fail('Стоимость бронирования изменилась. Требуется новая оплата.',409)
-        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp WHERE id=:id'),{'stamp':planned_arrival,'id':bid})
+        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp,arrival_duration_minutes=:minutes WHERE id=:id'),{'stamp':planned_arrival,'minutes':arrival_duration,'id':bid})
         if auto_confirm:
             db.execute(text("""UPDATE dorm_booking.bookings
                 SET status='CONFIRMED',auto_confirmed=true,admin_confirmed_at=now(),admin_confirmed_by=NULL
@@ -3696,7 +3866,9 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False, checkout_bed
     # Match the ordinary single-booking advisory lock; acquire every login first in stable order.
     for login in sorted({x[0].lower() for x in entries}):
         db.execute(text('SELECT pg_advisory_xact_lock(hashtext(:org),hashtext(:login))'),{'org':str(u['organization_id']),'login':login})
-    planned_arrival=None if preview and not validate_arrival else reserve_arrival_slot(db,arrival_organization(db,room['building_id']),body.check_in,body.arrival_time)
+    arrival_org=arrival_organization(db,room['building_id'])
+    planned_arrival=None if preview and not validate_arrival else reserve_arrival_slot(db,arrival_org,body.check_in,body.arrival_time)
+    arrival_duration=arrival_times_for_day(arrival_org,body.check_in)[1]
     # Lock exact physical beds in a stable order; existing exclusion constraints protect dates.
     if body.whole_room:
         physical=rows(db,"SELECT id FROM dorm_booking.beds WHERE room_id=:room AND status<>'ARCHIVED' ORDER BY id FOR UPDATE",room=room['room_id'])
@@ -3755,7 +3927,7 @@ def bundle_reserve(db, body, u, *, preview, validate_arrival=False, checkout_bed
                     bid=scalar(db,"SELECT dorm_booking.submit_bundle_bed(:bed,:uid,:start,:finish,:selection,NULL,:bundle)",
                         bed=bed,uid=card['id'],start=body.check_in,finish=finish,selection=selection,bundle=gid)
                     if planned_arrival is not None:
-                        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp WHERE id=:id'),{'stamp':planned_arrival,'id':bid})
+                        db.execute(text('UPDATE dorm_booking.bookings SET planned_arrival_at=:stamp,arrival_duration_minutes=:minutes WHERE id=:id'),{'stamp':planned_arrival,'minutes':arrival_duration,'id':bid})
                     amount=scalar(db,'SELECT booking_amount FROM dorm_booking.bookings WHERE id=:id',id=bid)
                     total_amount+=amount or 0
                     checkout_lines.append({'bed_id':int(bed),'check_in':body.check_in.isoformat(),'check_out':finish.isoformat()})
@@ -3892,6 +4064,35 @@ def expire_booking_bundles(db):
     return events
 
 
+def gpb_student_cancel_policy(payment, *, planned_arrival, consumed, active, initiator=True):
+    """Expose distinct deadlines; server/DB remain authoritative."""
+    now=payment['server_now']
+    due=payment.get('capture_due_at')
+    state=payment['state']
+    allowed=bool(active and initiator and not consumed and planned_arrival and now<planned_arrival
+                 and (state in ('CAPTURE_PENDING','CAPTURED') or (state=='HELD' and due)))
+    refund=bool(allowed and state=='HELD' and due and now<due)
+    return {'payment_cancel_allowed':allowed,'payment_refund_allowed':refund,
+            'booking_cancel_until':planned_arrival,
+            'payment_refund_until':min(due,planned_arrival) if due and planned_arrival else None,
+            'payment_hold_countdown':bool(active and initiator and not consumed and state=='HELD' and due),
+            'self_cancel_until':due,'self_cancel_server_now':now}
+
+
+def gpb_student_cancel_intent(db,payment,planned_arrival,consumed,active,refund_expected=None):
+    policy=gpb_student_cancel_policy(payment,planned_arrival=planned_arrival,consumed=consumed,active=active)
+    if not policy['payment_cancel_allowed']:
+        fail('Отмена недоступна после предполагаемого прибытия, заселения или закрытия заявки. Обратитесь к администратору.',409)
+    # Old clients only consented to a refundable cancellation. Never change
+    # that intent to non-refundable if the timer elapsed while confirming.
+    expected=True if refund_expected is None else refund_expected
+    if expected!=policy['payment_refund_allowed']:
+        fail('Условия отмены изменились. Обновите страницу и подтвердите отмену повторно.',409)
+    db.execute(text("SELECT set_config('dorm_booking.gpb_student_cancel_order',:id,true),"
+                    "set_config('dorm_booking.gpb_student_cancel_refund',:refund,true)"),
+               {'id':payment['id'],'refund':'yes' if expected else 'no'})
+
+
 @app.get('/api/booking-bundles/mine')
 def my_booking_bundles(background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
     roles(u,'STUDENT')
@@ -3923,7 +4124,9 @@ def my_booking_bundles(background_tasks:BackgroundTasks,db:Session=Depends(db_se
             participants_by_group.setdefault(group_id,[]).append({k:v for k,v in participant.items() if k!='bundle_id'})
     bundle_payments={p['bundle_id']:p for p in rows(db,"""SELECT p.bundle_id,p.state,p.capture_due_at,
         clock_timestamp() AS server_now,EXISTS(SELECT 1 FROM dorm_booking.bookings bk WHERE bk.bundle_id=p.bundle_id
-            AND (bk.actual_check_in_at IS NOT NULL OR bk.status IN ('NO_SHOW','COMPLETED'))) AS consumed
+            AND (bk.actual_check_in_at IS NOT NULL OR bk.status IN ('NO_SHOW','COMPLETED'))) AS consumed,
+        (SELECT CASE WHEN count(*)=count(bk.planned_arrival_at) THEN min(bk.planned_arrival_at) END
+         FROM dorm_booking.bookings bk WHERE bk.bundle_id=p.bundle_id) AS planned_arrival_at
         FROM dorm_booking.gpb_payment_orders p WHERE p.bundle_id=ANY(CAST(:ids AS bigint[]))""",ids=[g['id'] for g in groups])} if groups else {}
     for g in groups:
         g['participants']=participants_by_group.get(g['id'],[])
@@ -3931,9 +4134,8 @@ def my_booking_bundles(background_tasks:BackgroundTasks,db:Session=Depends(db_se
         if payment:
             g['payment_provider']='GPB_TEST'
             g['payment_status']=payment['state']
-            g['self_cancel_until']=payment['capture_due_at']
-            g['payment_cancel_allowed']=bool(g['is_initiator'] and g['status'] in ('PENDING_ADMIN','CONFIRMED')
-                and payment['state']=='HELD' and payment['capture_due_at'] and payment['server_now']<payment['capture_due_at'] and not payment['consumed'])
+            g.update(gpb_student_cancel_policy(payment,planned_arrival=payment['planned_arrival_at'],
+                consumed=payment['consumed'],active=g['status'] in ('PENDING_ADMIN','CONFIRMED'),initiator=g['is_initiator']))
         # Membership was verified above. Share the common number and places,
         # but not another participant's individual fee or technical period.
         g['display_booking_id']=next((p.get('application_number') or p['booking_id'] for p in g['participants']
@@ -3945,6 +4147,7 @@ def my_booking_bundles(background_tasks:BackgroundTasks,db:Session=Depends(db_se
 
 class BundleDecisionIn(BaseModel):
     action: Literal['accept','decline','cancel']
+    refund_expected: Optional[bool] = None
 
 
 @app.post('/api/booking-bundles/{bundle_id}/decision')
@@ -3968,14 +4171,19 @@ def booking_bundle_decision(bundle_id:int,body:BundleDecisionIn,background_tasks
             if not initiator: fail('Отменить всю заявку может только инициатор',403)
             if group['status']=='CONFIRMED' and scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND actual_check_in_at IS NOT NULL AND status='CONFIRMED')",id=bundle_id):
                 fail('После заселения обратитесь к администратору.',409)
-            payment=row(db,"""SELECT state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders WHERE bundle_id=:id FOR UPDATE""",id=bundle_id)
+            # The parent lock is also taken by the 1C arrival endpoint.
+            members=rows(db,"SELECT status,actual_check_in_at,planned_arrival_at FROM dorm_booking.bookings WHERE bundle_id=:id ORDER BY id FOR UPDATE",id=bundle_id)
+            payment=row(db,"""SELECT id,state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders WHERE bundle_id=:id FOR UPDATE""",id=bundle_id)
             if payment:
-                if payment['state']!='HELD' or not payment['capture_due_at'] or payment['server_now']>=payment['capture_due_at'] or scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND (actual_check_in_at IS NOT NULL OR status IN ('NO_SHOW','COMPLETED')))",id=bundle_id):
-                    fail('Срок отмены истёк или размещение уже началось. Обратитесь к администратору.',409)
+                planned=min((m['planned_arrival_at'] for m in members),default=None) if members and all(m['planned_arrival_at'] for m in members) else None
+                consumed=not members or any(m['actual_check_in_at'] is not None or m['status'] in ('NO_SHOW','COMPLETED') for m in members)
+                gpb_student_cancel_intent(db,payment,planned,consumed,group['status'] in ('PENDING_ADMIN','CONFIRMED'),body.refund_expected)
             elif group['status']=='CONFIRMED' and not scalar(db,"SELECT EXISTS(SELECT 1 FROM dorm_booking.bookings WHERE bundle_id=:id AND status='CONFIRMED' AND auto_confirmed AND admin_confirmed_at+cancellation_hours_snapshot*interval '1 hour'>clock_timestamp())",id=bundle_id):
                 fail('Срок самостоятельной отмены истёк. Обратитесь к администратору.',409)
             if group['status'] not in ('WAITING','PENDING_ADMIN','CONFIRMED'): fail('Заявка уже закрыта',409)
-            scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED')",id=bundle_id); status='CANCELLED'
+            if not scalar(db,"SELECT dorm_booking.close_booking_bundle(:id,'CANCELLED')",id=bundle_id):
+                fail('Заявка уже закрыта',409)
+            status='CANCELLED'
         else:
             if initiator or group['status']!='WAITING' or not any(x['bundle_reply']=='WAITING' for x in mine):
                 fail('Подтверждение уже обработано',409)
@@ -3994,6 +4202,8 @@ def booking_bundle_decision(bundle_id:int,body:BundleDecisionIn,background_tasks
         db.commit()
         for event in events: _schedule_onec_system_event(background_tasks,event)
         return {'status':status}
+    except HTTPException:
+        db.rollback();raise
     except SQLAlchemyError as e:
         db.rollback();raise wrap_db_error(e)
 
@@ -4132,17 +4342,18 @@ def my_bookings(db:Session=Depends(db_session),u:dict=Depends(current_user)):
             booking['payment_status']=p['state']
             booking['payment_amount']=p['amount_minor']/100
             booking['payment_capture_due_at']=p['capture_due_at']
-            booking['self_cancel_until']=p['capture_due_at']
-            booking['self_cancel_server_now']=p['server_now']
-            booking['payment_cancel_allowed']=(p['state']=='HELD' and p['capture_due_at'] and
-                p['server_now']<p['capture_due_at'] and not booking['actual_check_in_at'] and
-                booking['status'] in ('PENDING_ADMIN','CONFIRMED'))
+            booking.update(gpb_student_cancel_policy(p,planned_arrival=booking['planned_arrival_at'],
+                consumed=bool(booking['actual_check_in_at']),active=booking['status'] in ('PENDING_ADMIN','CONFIRMED')))
     attach_accommodation_media(db,bookings)
     return bookings
 
 
+class StudentCancelIn(BaseModel):
+    refund_expected: Optional[bool] = None
+
+
 @app.post('/api/bookings/{booking_id}/cancel')
-def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user)):
+def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=Depends(db_session),u:dict=Depends(current_user),body:Optional[StudentCancelIn]=None):
     roles(u,'STUDENT','GUEST')
     try:
         owner_user_id = u['id']
@@ -4170,7 +4381,8 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             fail('Заявка не найдена',404)
         if scalar(db,'SELECT bundle_id FROM dorm_booking.bookings WHERE id=:id',id=booking_id):
             fail('Используйте карточку общей заявки для отмены',409)
-        if scalar(db,'SELECT actual_check_in_at FROM dorm_booking.bookings WHERE id=:id FOR UPDATE',id=booking_id):
+        locked=row(db,'SELECT status,actual_check_in_at,planned_arrival_at FROM dorm_booking.bookings WHERE id=:id FOR UPDATE',id=booking_id)
+        if not locked or locked['actual_check_in_at']:
             fail('После заселения обратитесь к администратору.',409)
         bed_id = int(booking_context['bed_id']) if booking_context.get('bed_id') else None
         pool_id = int(booking_context['pool_id']) if booking_context.get('pool_id') else None
@@ -4178,11 +4390,11 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
         if bed_id:
             before = _onec_bed_registry_row(db, int(booking_context['organization_id']), bed_id)
             previous_bed_status = before.get('occupancy_status') if before else None
-        payment=row(db,"""SELECT state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders
+        payment=row(db,"""SELECT id,state,capture_due_at,clock_timestamp() AS server_now FROM dorm_booking.gpb_payment_orders
             WHERE booking_id=:bid FOR UPDATE""",bid=booking_id)
         if payment:
-            if payment['state']!='HELD' or not payment['capture_due_at'] or payment['server_now']>=payment['capture_due_at']:
-                fail('Срок самостоятельной отмены истёк или средства уже списываются. Обратитесь к администратору.',409)
+            gpb_student_cancel_intent(db,payment,locked['planned_arrival_at'],bool(locked['actual_check_in_at']),
+                                      locked['status'] in ('PENDING_ADMIN','CONFIRMED'),body.refund_expected if body else None)
             if not scalar(db,"UPDATE dorm_booking.bookings SET status='CANCELLED',cancelled_at=clock_timestamp() WHERE id=:bid AND person_user_id=:uid AND status IN ('PENDING_ADMIN','CONFIRMED') AND actual_check_in_at IS NULL RETURNING id",bid=booking_id,uid=owner_user_id):
                 fail('Бронирование уже закрыто.',409)
         else:
@@ -4201,9 +4413,10 @@ def student_cancel(booking_id:int,background_tasks:BackgroundTasks,db:Session=De
             'summary': f'Пользователь отменил заявку №{booking_context.get("application_number") or booking_id}' + (f' · место {bed_id}' if bed_id else f' · пул {pool_id}') + (f' · {str(booking_context["check_in_date"])[:10]} — {str(booking_context["check_out_date"])[:10]}' if booking_context.get('check_in_date') and booking_context.get('check_out_date') else ''),
         }
         _store_onec_system_event(db, event)
+        final_state=scalar(db,'SELECT state FROM dorm_booking.gpb_payment_orders WHERE id=:id',id=payment['id']) if payment else None
         db.commit()
         _schedule_onec_system_event(background_tasks, event)
-        return {'ok':True,**({'payment_status':'RELEASE_PENDING'} if payment else {})}
+        return {'ok':True,**({'payment_status':final_state} if payment else {})}
     except HTTPException:
         db.rollback()
         raise
@@ -9470,7 +9683,7 @@ def booking_start_window(today: date, rules: Optional[dict]) -> tuple[date, date
     """Return the inclusive arrival window configured by the organization."""
     rules = rules or {}
     min_days = int(rules.get('start_min_days') if rules.get('start_min_days') is not None else 1)
-    max_days = int(rules.get('start_max_days') if rules.get('start_max_days') is not None else 7)
+    max_days = min(7, int(rules.get('start_max_days') if rules.get('start_max_days') is not None else 7))
     return today + timedelta(days=min_days), today + timedelta(days=max_days)
 
 
@@ -13674,6 +13887,7 @@ def quote(body: QuoteInput, db: Session=Depends(db_session), u:dict=Depends(curr
     require_student_booking_permission(db, u)
     offer_building_id = require_guest_offer(db,u,body.mode,body.offer_id)
     host_org_id = partner_host_id(db, u, offer_building_id)
+    validate_arrival_day(db,arrival_organization(db,offer_building_id),body.check_in)
     selected_tariff_id = None
     booking_user = u
     if u['role'] == 'STUDENT':
@@ -14952,8 +15166,8 @@ def _add_block(body:NewBlock,db:Session,u:dict,*,commit=True):
 
 
 class BookingRulesSettings(BaseModel):
-    start_min_days: int = Field(ge=0, le=365)
-    start_max_days: int = Field(ge=0, le=365)
+    start_min_days: int = Field(ge=0, le=7)
+    start_max_days: int = Field(ge=0, le=7)
     paid_max_months: int = Field(ge=1, le=120)
     guest_max_days: int = Field(ge=1, le=365)
     budget_requires_study_end: bool = False
@@ -14961,23 +15175,34 @@ class BookingRulesSettings(BaseModel):
     booking_offset_enabled: Optional[bool] = None
     booking_offset_percent: Optional[Decimal] = Field(default=None,ge=0,le=100,max_digits=5,decimal_places=2)
     cancellation_hours: Optional[Decimal] = Field(default=None,ge=MIN_CANCELLATION_HOURS,le=MAX_CANCELLATION_HOURS,max_digits=5,decimal_places=2)
+    arrival_schedule_enabled: Optional[bool] = None
+    arrival_schedule: Optional[dict] = None
+    arrival_slot_minutes: Optional[int] = Field(default=None,ge=1,le=180)
 
 
 @app.get('/api/admin/booking-rules')
 def admin_booking_rules(db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
     value=row(db, """SELECT start_min_days,start_max_days,paid_max_months,
-        guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours FROM dorm_booking.booking_rules
+        guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours,arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes FROM dorm_booking.booking_rules
         WHERE organization_id=:org""",org=oid)
     return {'configured':value is not None,'max_cancellation_hours':MAX_CANCELLATION_HOURS,
             **(value or dict(start_min_days=1,start_max_days=7,paid_max_months=12,
-                              guest_max_days=7,budget_requires_study_end=False,require_student_dormitory_assignment=False,booking_offset_enabled=False,booking_offset_percent=0,cancellation_hours=DEFAULT_CANCELLATION_HOURS))}
+                              guest_max_days=7,budget_requires_study_end=False,require_student_dormitory_assignment=False,booking_offset_enabled=False,booking_offset_percent=0,cancellation_hours=DEFAULT_CANCELLATION_HOURS,arrival_schedule_enabled=False,arrival_schedule=DEFAULT_ARRIVAL_SCHEDULE,arrival_slot_minutes=30))}
 
 
 @app.put('/api/admin/booking-rules')
 def admin_update_booking_rules(body:BookingRulesSettings,
                                db:Session=Depends(db_session),u:dict=Depends(current_user)):
     oid=org_admin(u)
+    existing_schedule=row(db,"SELECT arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes FROM dorm_booking.booking_rules WHERE organization_id=:org",org=oid) or {}
+    schedule_enabled=body.arrival_schedule_enabled if body.arrival_schedule_enabled is not None else bool(existing_schedule.get('arrival_schedule_enabled'))
+    schedule=body.arrival_schedule if body.arrival_schedule is not None else existing_schedule.get('arrival_schedule',DEFAULT_ARRIVAL_SCHEDULE)
+    minutes=body.arrival_slot_minutes if body.arrival_slot_minutes is not None else existing_schedule.get('arrival_slot_minutes',30)
+    try:
+        schedule=validate_arrival_schedule(schedule,minutes)
+    except ValueError as exc:
+        fail(str(exc),422)
     if body.start_max_days<body.start_min_days:
         fail('Последний день начала проживания не может быть раньше первого',422)
     if body.budget_requires_study_end:
@@ -15002,8 +15227,8 @@ def admin_update_booking_rules(body:BookingRulesSettings,
     try:
         db.execute(text("""INSERT INTO dorm_booking.booking_rules
           (organization_id,start_min_days,start_max_days,paid_max_months,
-           guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours)
-          VALUES(:org,:min,:max,:months,:days,:study,:placement,COALESCE(:offset_enabled,false),COALESCE(:offset_percent,0),COALESCE(:cancel_hours,24))
+           guest_max_days,budget_requires_study_end,require_student_dormitory_assignment,booking_offset_enabled,booking_offset_percent,cancellation_hours,arrival_schedule_enabled,arrival_schedule,arrival_slot_minutes)
+          VALUES(:org,:min,:max,:months,:days,:study,:placement,COALESCE(:offset_enabled,false),COALESCE(:offset_percent,0),COALESCE(:cancel_hours,24),:schedule_enabled,CAST(:schedule AS jsonb),:minutes)
           ON CONFLICT (organization_id) DO UPDATE SET
           start_min_days=EXCLUDED.start_min_days,
           start_max_days=EXCLUDED.start_max_days,
@@ -15013,10 +15238,12 @@ def admin_update_booking_rules(body:BookingRulesSettings,
           require_student_dormitory_assignment=EXCLUDED.require_student_dormitory_assignment,
           booking_offset_enabled=COALESCE(:offset_enabled,booking_rules.booking_offset_enabled),
           booking_offset_percent=COALESCE(:offset_percent,booking_rules.booking_offset_percent),
-          cancellation_hours=COALESCE(:cancel_hours,booking_rules.cancellation_hours)"""),
+          cancellation_hours=COALESCE(:cancel_hours,booking_rules.cancellation_hours),
+          arrival_schedule_enabled=EXCLUDED.arrival_schedule_enabled,arrival_schedule=EXCLUDED.arrival_schedule,
+          arrival_slot_minutes=EXCLUDED.arrival_slot_minutes"""),
           {'org':oid,'min':body.start_min_days,'max':body.start_max_days,
            'months':body.paid_max_months,'days':body.guest_max_days,
-           'study':body.budget_requires_study_end,'placement':require_placement,'offset_enabled':body.booking_offset_enabled,'offset_percent':body.booking_offset_percent,'cancel_hours':body.cancellation_hours})
+           'study':body.budget_requires_study_end,'placement':require_placement,'offset_enabled':body.booking_offset_enabled,'offset_percent':body.booking_offset_percent,'cancel_hours':body.cancellation_hours,'schedule_enabled':schedule_enabled,'schedule':json.dumps(schedule),'minutes':minutes})
         log(db,u,'BOOKING_RULES_UPDATED','booking_rules',oid)
         db.commit()
         return {'ok':True}
